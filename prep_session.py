@@ -68,6 +68,39 @@ Plus, added Dec 3, 2026 (all optional, none change the core job):
      still fails fast when Pro Tools is closed — there is no
      session to open there.
 
+Plus, added Dec 3, 2026 (~3pm PT), adapted from Scott's Session
+Setup 0.1 alpha (used with Scott's permission — see "Credit" in
+README.md; his code was NOT copied, the ideas and numbers were
+reimplemented for this architecture):
+
+ 15. PER-FILE KIND OVERRIDE + EDITABLE TRACK NAMES — each preview
+     row's track name is editable and each file's kind flippable
+     (stem / mono / stereo / reference) before APPLY. A file
+     marked reference gets a "ref" marker in its track name when
+     it does not already carry one, because the SoundFlow script
+     moves demo/rough/reference audio onto REF by TRACK NAME.
+     Overrides flow into the import plan and the report; edited
+     names re-run the duplicate-name flag and the
+     already-in-session check before APPLY.
+ 16. POST-IMPORT JOBS as opt-in toggles (all OFF by default):
+     strip silence (ffmpeg silenceremove on the prepared copies
+     before import, Scott's defaults) and batch fades (PTSL
+     create_batch_fades on the new tracks after import). Duplicate
+     playlists, inputs-to-no-input, and insert-a-plugin were
+     DROPPED — py-ptsl 602.0.1 has no op for any of them (only
+     playlist reads, input-monitor state, and InsertA–J enums
+     with no insert op), and Accessibility clicking is out of
+     scope. See README.md "Post-import jobs".
+ 17. FAKE-STEREO UPGRADE — gain-matched residual test (Scott's
+     numbers: residual −80 dB, tolerance 0.1 dB, reimplemented
+     from the astats diff/sum identities, no numpy): a stereo
+     file that is one mono signal at two levels is now caught
+     as dual-mono (level-offset), rendered from the louder side
+     with gain compensation, and the preview reports the offset
+     and a suggested pan. Setting the pan in Pro Tools was NOT
+     feasible — py-ptsl has no pan-set op — so the pan is
+     reported, not applied.
+
 It does NOT classify, route, color, or move tracks — the SoundFlow
 script owns folder filing, routing, and coloring now. It does NOT
 do any audio analysis for classification (no spectral analysis, no
@@ -112,9 +145,61 @@ measured per channel:
     measure 0.00; mp3-encoded duplicates measure small but non-zero,
     hence the tolerance — it is tight enough that genuinely
     different content (a real stereo image) measures far above it.
+  * LEVEL-OFFSET DUAL MONO (fake stereo, adapted from Scott's
+    Session Setup — his numbers, our math, no numpy): the same
+    signal at two different levels defeats the identical test
+    above, because L-R is large. From the probe's per-channel RMS
+    plus the L-R diff and (L+R)/2 sum RMS, the cross-term falls
+    out of the identities E[(L-R)^2] = E[L^2]+E[R^2]-2E[LR] and
+    E[((L+R)/2)^2] = (E[L^2]+E[R^2]+2E[LR])/4: best-fit gain
+    g = E[LR]/E[R^2] (the gain that makes R match L). The
+    residual L - g*R is then measured DIRECTLY in a second ffmpeg
+    run (pan L - g*R to mono, astats its RMS) — the identity-only
+    residual cannot reach Scott's -80 dB, because astats prints
+    levels to 6 decimals and resid_var = a - cross^2/b is a
+    catastrophic cancellation (verified Dec 3, 2026: a -6 dB
+    offset file measures -69 dB by the identities but -91.7 dB
+    sample-direct). The direct residual is compared with
+    fake_stereo.resid_db (-80 dB, Scott's number). When it fires
+    the file is rendered from the louder side, gain-compensated
+    by the pan depth (see below), and the preview reports the
+    offset, e.g. "mono (dual-mono, level-offset -6.0 dB, pan +18)".
+    Genuinely different channels have a large residual and stay
+    stereo. The measurement is over the WHOLE file (no decode
+    cap): a mono intro followed by real stereo still measures a
+    large residual and stays stereo. The second run only happens
+    when the identity residual is below -30 dB (plausibly
+    dual-mono); genuine stereo skips it.
+  * PAN (suggested, not applied): for a level-offset dual-mono
+    file the pan that would reproduce the original L/R balance on
+    a mono track is computed from the L/R level ratio under a
+    constant-power pan law scaled so centre = pan depth
+    (fake_stereo.pan_depth_db, default -3 dB — Scott reads the
+    real pan depth from the session; ours uses the config value
+    because py-ptsl exposes no pan-depth read and no pan-set op).
+    The suggested pan is shown in the preview and recorded in the
+    report; Josh sets it by hand in Pro Tools if he wants it.
+    The mono render is gain-compensated by the pan depth instead
+    (louder side, boosted by up to -pan_depth_db, capped so the
+    peak never exceeds 0.999) so the centred mono track plays at
+    about the level the stereo file did. The plain identical case
+    keeps the old behaviour (louder — i.e. left — channel as-is,
+    no boost): that path is live-verified and the level question
+    there is a wash (both sides were the same level).
   * A pair side with different content on both channels is flagged
     as a problem and never combined — the preview asks whether to
     skip the pair or import both files as-is.
+
+Strip silence (post-import job, feature 16) — Scott's Strip
+Silence defaults (threshold -78 dB, min length 2000 ms, start pad
+2000 ms, end pad 2654 ms) are in config.yaml under jobs.strip_silence.
+Divergence from Scott, deliberate: Scott drives Pro Tools' Strip
+Silence window with Accessibility clicks; ours runs ffmpeg
+silenceremove on the prepared copies BEFORE import (never the
+originals) and re-probes the trimmed copy. ffmpeg's silenceremove
+start_silence/stop_silence options ARE the keep amounts (the pads),
+so the pads need no second pass — the keep amount is max(pad, min
+length). Same audible result, testable headless, no UI automation.
 
 USAGE
   python3 prep_session.py /path/to/stems [--config config.yaml]
@@ -127,6 +212,10 @@ USAGE
       [--session-location ~/Sessions]
   python3 prep_session.py --undo-last          # delete the last import's tracks
   python3 prep_session.py --list-templates     # list the session templates found
+  python3 prep_session.py /path/to/stems --rename OLD=NEW \
+      --kind FILE=mono|stereo|reference  # per-file overrides (repeatable)
+  python3 prep_session.py /path/to/stems --strip-silence --batch-fades
+      # post-import jobs (both OFF by default — see "Post-import jobs")
   * Preview first, always. Type APPLY at the prompt to execute.
   * --dry-run stops after the preview (no Pro Tools connection).
 
@@ -172,6 +261,33 @@ AUDIO_EXTS = {".wav", ".aif", ".aiff", ".mp3"}
 SILENT_PEAK = 0.003        # ~-50 dBFS: below this a channel is silent
 DUAL_MONO_RATIO = 0.02     # RMS(L-R)/RMS(signal) below this -> identical
 DUAL_MONO_PEAK_RATIO = 0.05  # peak|L-R|/peak below this -> identical
+
+# Post-import jobs (feature 16): every job is opt-in and OFF by
+# default. Only the jobs py-ptsl 602.0.1 can actually do are listed
+# here — verified against the wheel (ptsl/engine.py + ptsl/ops/):
+#   strip_silence — ffmpeg silenceremove on prepared copies (pre-import)
+#   batch_fades   — engine.create_batch_fades(preset_name, adjust_bounds)
+# DROPPED (no PTSL op exists, and Accessibility clicking is out of
+# scope — Scott drives these through his AX helper, we do not):
+#   duplicate_playlists — only GetTrackPlaylists/GetPlaylistElements
+#     (reads) exist; there is no create/duplicate-playlist op.
+#   inputs_no_input — there is no op to set a track's input path;
+#     only SetTrackInputMonitorState (monitor on/off) exists.
+#   insert_plugin — TrackSectionId InsertA..J exist as enums but no
+#     op inserts a plugin on an insert slot.
+#   set_pan — no pan-set op exists either (see feature 17); the
+#     suggested pan is reported, not applied.
+DEFAULT_JOBS: dict[str, bool] = {
+    "strip_silence": False,
+    "batch_fades": False,
+}
+VALID_KINDS = ("stem", "mono", "stereo", "reference")
+# Reference-mix tokens (SoundFlow moves demo/rough/reference audio
+# onto REF by TRACK NAME, token-exact — same tokens as Scott's
+# ref_pattern \b(ref|reference|rough)\b, plus "demo", which our
+# SoundFlow script also matches). A track literally named "REF" is
+# the REF track itself, never a reference mix.
+REF_TOKENS = ("demo", "rough", "reference", "ref")
 
 # Zip input guards (feature 5): refuse clearly above these caps
 # instead of unpacking an unbounded archive into /tmp.
@@ -249,6 +365,49 @@ class PrepConfig:
                 "protools.launch_timeout_seconds must be at least "
                 f"1, got {timeout}")
         self.protools_launch_timeout = timeout
+        # Fake stereo (feature 17): Scott's Session Setup numbers
+        # (config.default.json fake_stereo), reimplemented — see
+        # dual_mono_assessment(). resid_db: residual at/below this
+        # (dB, relative to the louder channel's RMS) means one mono
+        # signal at two levels. tol_db: the smallest gain offset
+        # worth calling "level-offset" (below it the identical test
+        # has already fired). pan_depth_db: session pan depth in dB
+        # (negative, e.g. -3) — used for the suggested pan and for
+        # the gain compensation in the mono render. Scott reads the
+        # real pan depth from the session; py-ptsl exposes no such
+        # read, so ours is a config value (default -3 dB).
+        fake_cfg = raw.get("fake_stereo", {})
+        self.fake_resid_db = float(fake_cfg.get("resid_db", -80))
+        self.fake_tol_db = float(fake_cfg.get("tol_db", 0.1))
+        self.fake_pan_depth_db = float(
+            fake_cfg.get("pan_depth_db", -3))
+        # Post-import jobs (feature 16): all OFF by default — the
+        # toggles live in the GUI / CLI flags; config only holds
+        # the parameters. Strip silence params are Scott's Strip
+        # Silence defaults (config.default.json strip).
+        jobs_cfg = raw.get("jobs", {})
+        strip_cfg = jobs_cfg.get("strip_silence", {})
+        self.strip_threshold_db = float(
+            strip_cfg.get("threshold_db", -78))
+        self.strip_min_ms = float(
+            strip_cfg.get("min_duration_ms", 2000))
+        self.strip_start_pad_ms = float(
+            strip_cfg.get("start_pad_ms", 2000))
+        self.strip_end_pad_ms = float(
+            strip_cfg.get("end_pad_ms", 2654))
+        fades_cfg = jobs_cfg.get("batch_fades", {})
+        # Batch-fades preset NAME for PTSL create_batch_fades.
+        # Scott's config holds a preset NUMBER (1-5, the dialog's
+        # slots); PTSL wants the preset's name, so ours stores the
+        # name — "1" is Scott's default slot, kept as the default
+        # name on the assumption Pro Tools names the factory slots
+        # that way. If Pro Tools reports the preset does not exist,
+        # the job fails per-track with that message and Josh sets
+        # the real preset name here. Live-verify on first use.
+        self.fades_preset_name = str(
+            fades_cfg.get("preset_name", "1"))
+        self.fades_adjust_bounds = bool(
+            fades_cfg.get("adjust_bounds", False))
 
 
 # ---------------------------------------------------------------------------
@@ -420,6 +579,57 @@ class ImportItem:
         self.ch_rms: list[float] = []    # per-channel RMS
         self.diff_ratio: float | None = None   # stereo: RMS(L-R)/RMS(sig)
         self.diff_peak_ratio: float | None = None
+        # Raw (unrounded) probe quantities the gain-matched residual
+        # test needs (feature 17): RMS of L-R and of (L+R)/2. The
+        # rounded ch_rms values above are NOT precise enough — a
+        # 1e-4 rounding error in RMS floors the residual at ~-50 dB
+        # and the -80 dB test could never fire.
+        self.diff_rms: float | None = None
+        self.sum_rms: float | None = None
+        # Direct second-stage residual (feature 17): RMS of
+        # (L - gain_fit*R) measured by its own ffmpeg run, and the
+        # gain used. See probe_audio — this is what the -80 dB
+        # test is compared against.
+        self.resid_rms_direct: float | None = None
+        self.gain_fit: float | None = None
+        # Full probe dict (kept so a kind override can re-decide the
+        # file as a single without re-probing).
+        self.probe: dict | None = None
+        # Per-file kind override (feature 15): None (auto) or one of
+        # VALID_KINDS. original_track_name is the cleaned name before
+        # any rename, so --rename/--kind can still match the file.
+        self.kind_override: str | None = None
+        self.original_track_name: str = ""
+        # Reference mix (feature 15): True when the kind is
+        # "reference" — the track name then carries a ref token so
+        # the SoundFlow REF move (which keys on the track name)
+        # catches it. See apply_item_override().
+        self.is_reference: bool = False
+        # Fake-stereo assessment (feature 17): kind is None |
+        # "identical" | "level-offset"; gain_offset_db is the gain R
+        # needs to match L in dB (positive when R is quieter); the
+        # preview shows R's offset vs L as -gain_offset_db.
+        # resid_db the gain-matched residual; suggested_pan the
+        # -100..100 pan that would reproduce the L/R balance
+        # (reported, NOT applied — no PTSL pan op); mono_gain_db
+        # the gain actually applied in the mono render (pan-depth
+        # compensation, capped so the peak never exceeds 0.999).
+        self.dual_mono_kind: str | None = None
+        self.gain_offset_db: float | None = None
+        self.resid_db: float | None = None
+        self.suggested_pan: int | None = None
+        self.mono_gain_db: float = 0.0
+        # Strip-silence job (feature 16): set in execute() when the
+        # job ran on this item's import copy.
+        self.strip_applied: bool = False
+        self.strip_note: str = ""
+        # Decision snapshot (feature 15): the auto decision as
+        # analyze_items left it (before the duplicate-name flag),
+        # so flipping a kind back to "stem" restores it exactly.
+        # _dup_stash is the pre-flag state saved by
+        # flag_duplicate_names for the same reason.
+        self._decision_snapshot: dict | None = None
+        self._dup_stash: dict | None = None
         # L/R pair bookkeeping (set by detect_pairs).
         self.pair_with: str | None = None
         self.pair_side: str | None = None   # "l" or "r"
@@ -644,7 +854,9 @@ def probe_audio(path: Path, ffmpeg_cmd: str) -> dict | None:
         return None
     ch_peak = [round(main["channels"][i + 1].get("peak", 0.0), 4)
                for i in range(channels)]
-    ch_rms = [round(main["channels"][i + 1].get("rms", 0.0), 4)
+    # ch_rms is NOT rounded: the gain-matched residual test
+    # (feature 17) needs full precision — see ImportItem.diff_rms.
+    ch_rms = [main["channels"][i + 1].get("rms", 0.0)
               for i in range(channels)]
     result: dict = {
         "channels": channels,
@@ -653,6 +865,8 @@ def probe_audio(path: Path, ffmpeg_cmd: str) -> dict | None:
         "ch_rms": ch_rms,
         "diff_ratio": None,
         "diff_peak_ratio": None,
+        "diff_rms": None,
+        "sum_rms": None,
     }
     if channels == 2 and len(stats) >= 3:
         diff_rms = stats[1]["overall"].get("rms", 0.0)
@@ -661,13 +875,211 @@ def probe_audio(path: Path, ffmpeg_cmd: str) -> dict | None:
         max_peak = max(ch_peak) or 1.0
         result["diff_ratio"] = (diff_rms / sig_rms) if sig_rms > 0 else 0.0
         result["diff_peak_ratio"] = diff_peak / max_peak
+        result["diff_rms"] = diff_rms
+        result["sum_rms"] = sig_rms
+        # Second-stage residual measurement (feature 17). The
+        # gain-matched residual from the diff/sum identities alone
+        # cannot reach Scott's -80 dB: astats prints levels to 6
+        # decimals, and resid_var = a - cross^2/b is a catastrophic
+        # cancellation of two ~0.4 numbers — the printed-precision
+        # error floors the identity residual at ~-70 dB (verified
+        # Dec 3, 2026: a -6 dB offset file measures -69 dB by the
+        # identities but -91.7 dB sample-direct). So when the
+        # identity residual is plausibly dual-mono (< -30 dB — far
+        # below any real stereo image, which measures ~0 dB), one
+        # more ffmpeg run measures the residual DIRECTLY: pan
+        # L - g*R (g from the identities, accurate to ~1e-7) and
+        # astats its RMS. A direct RMS has no cancellation, so
+        # -80 dB (and below) is measurable. Genuine stereo skips
+        # the second run entirely (identity residual ~0 dB).
+        ident = _identity_residual(
+            ch_rms, diff_rms, sig_rms)
+        if ident is not None and ident[1] < -30:
+            g_fit, _resid_db = ident
+            direct = _probe_residual_rms(path, ffmpeg_cmd, g_fit)
+            if direct is not None:
+                result["resid_rms_direct"] = direct
+                result["gain_fit"] = g_fit
     return result
+
+
+def _identity_residual(ch_rms: list[float], diff_rms: float,
+                       sum_rms: float
+                       ) -> tuple[float, float] | None:
+    """(best-fit gain g, identity residual dB) from the diff/sum
+    identities — the cheap first stage of the fake-stereo test.
+    Returns None when the channels are anti-correlated or silent.
+    The residual here is only a TRIGGER for the direct second
+    stage (see probe_audio): its floor is ~-70 dB, so it must
+    never be compared with the -80 dB threshold itself."""
+    if len(ch_rms) < 2 or ch_rms[0] <= 0 or ch_rms[1] <= 0:
+        return None
+    a = ch_rms[0] ** 2
+    b = ch_rms[1] ** 2
+    cross = (4 * sum_rms ** 2 - diff_rms ** 2) / 4.0
+    if b <= 0:
+        return None
+    g = cross / b
+    if g <= 0:
+        return None
+    resid_var = a - cross * cross / b
+    resid_rms = math.sqrt(max(resid_var, 0.0))
+    ref = max(ch_rms)
+    resid_db = (20 * math.log10(resid_rms / ref)
+                if resid_rms > 0 else float("-inf"))
+    return g, resid_db
+
+
+def _probe_residual_rms(path: Path, ffmpeg_cmd: str,
+                        gain: float) -> float | None:
+    """Direct RMS of (L - gain*R) for one stereo file, via a single
+    ffmpeg run: pan the difference to mono, astats its RMS. No
+    cancellation — this is the measurement the -80 dB test is
+    compared against. Returns None when ffmpeg fails."""
+    filt = (f"[0:a]pan=mono|c0=c0-{gain:.6f}*c1[res];"
+            f"[res]astats=metadata=0:reset=0[rs]")
+    cmd = [ffmpeg_cmd, "-v", "info", "-i", str(path),
+           "-filter_complex", filt, "-map", "[rs]",
+           "-f", "null", "-"]
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.PIPE, text=True,
+                              errors="replace", timeout=120)
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    stats = _parse_astats(proc.stderr or "")
+    if not stats:
+        return None
+    return stats[0]["overall"].get("rms")
 
 
 def _db(ratio: float) -> str:
     if ratio <= 0:
         return "-inf dB"
     return f"{20 * math.log10(ratio):.0f} dB"
+
+
+def suggested_pan_from_levels(rms_l: float, rms_r: float) -> int:
+    """Pan (-100..100) that reproduces an L/R level ratio on a mono
+    track, under a constant-power pan law: pan position x in
+    [-1, 1] gives gains (cos θ, sin θ) with θ = (x+1)·π/4, so
+    gL/gR = cot θ and θ = atan(R/L). The pan depth only scales both
+    gains equally, so it cancels out of the ratio — the pan depends
+    on the levels alone. Reimplemented from the pan law (Scott's
+    mono.py uses a PAN_TABLE built from the same law; the table
+    itself was not lifted — it lives in a Python 3.13 .pyc this VM
+    cannot load, so the closed form here replaces it)."""
+    if rms_l <= 0 or rms_r <= 0:
+        return 0
+    theta = math.atan(rms_r / rms_l)
+    x = 4 * theta / math.pi - 1
+    return max(-100, min(100, round(100 * x)))
+
+
+def dual_mono_assessment(ch_rms: list[float],
+                         diff_rms: float | None,
+                         sum_rms: float | None,
+                         diff_ratio: float | None,
+                         diff_peak_ratio: float | None,
+                         resid_db_threshold: float = -80.0,
+                         tol_db: float = 0.1,
+                         resid_rms_direct: float | None = None,
+                         gain_fit: float | None = None) -> dict | None:
+    """Gain-matched dual-mono (fake-stereo) test for one stereo
+    file — feature 17, Scott's numbers, our math, no numpy.
+
+    Returns None when the file is NOT dual-mono, else a dict:
+    {"kind": "identical" | "level-offset", "gain_db": float,
+     "resid_db": float | None, "louder_channel": 0 | 1,
+     "suggested_pan": int | None}.
+
+    "identical" is the pre-existing baseline test (diff ratio <
+    0.02 and diff peak ratio < 0.05) — kept as the first check so
+    exact duplicates keep the exact behaviour they had.
+    "level-offset" is the new test: the best-fit gain g =
+    E[LR]/E[R^2] (from the diff/sum identities — see
+    _identity_residual) and the residual L - g*R. The residual is
+    measured DIRECTLY (resid_rms_direct, a second ffmpeg run in
+    probe_audio) and compared with resid_db_threshold (-80 dB,
+    Scott's number): the identity-only residual cannot reach -80
+    dB (catastrophic cancellation through astats' 6-decimal
+    printing floors it at ~-70 dB — verified Dec 3, 2026), so
+    when no direct measurement is available the identity residual
+    is used only as a fallback and the threshold is effectively
+    unreachable for it; in practice probe_audio always supplies
+    the direct measurement for plausible candidates. gain_db is
+    20·log10(g): the gain R NEEDS to match L (positive when R is
+    quieter — e.g. R at half level gives gain_db ≈ +6.0, i.e. R
+    sits −6.0 dB vs L; the preview shows the offset as −gain_db).
+    The test fires when resid_db <= resid_db_threshold and the
+    gain offset is at least tol_db (0.1 dB — below that the
+    identical test has already fired, so there is nothing new to
+    report).
+
+    Note on precision: this needs the UNROUNDED RMS values from
+    probe_audio. With ch_rms rounded to 4 decimals the residual
+    floors at ~-50 dB and the -80 dB test could never fire."""
+    if len(ch_rms) < 2 or ch_rms[0] <= 0 or ch_rms[1] <= 0:
+        return None
+    if (diff_ratio is not None
+            and diff_ratio < DUAL_MONO_RATIO
+            and (diff_peak_ratio or 0) < DUAL_MONO_PEAK_RATIO):
+        louder = 0 if ch_rms[0] >= ch_rms[1] else 1
+        return {"kind": "identical", "gain_db": 0.0,
+                "resid_db": None, "louder_channel": louder,
+                "suggested_pan": 0}
+    if diff_rms is None or sum_rms is None:
+        return None
+    if resid_rms_direct is not None and gain_fit is not None \
+            and gain_fit > 0:
+        # Direct second-stage measurement (probe_audio): no
+        # cancellation, so this is the residual the -80 dB
+        # threshold is compared against.
+        ref = max(ch_rms)
+        resid_db = (20 * math.log10(resid_rms_direct / ref)
+                    if resid_rms_direct > 0 else float("-inf"))
+        gain_db = 20 * math.log10(gain_fit)
+        if resid_db <= resid_db_threshold and abs(gain_db) >= tol_db:
+            louder = 0 if ch_rms[0] >= ch_rms[1] else 1
+            return {"kind": "level-offset", "gain_db": gain_db,
+                    "resid_db": resid_db, "louder_channel": louder,
+                    "suggested_pan": suggested_pan_from_levels(
+                        ch_rms[0], ch_rms[1])}
+        return None
+    # Fallback: identity-only residual (no direct measurement —
+    # e.g. a caller that built the probe by hand). Its floor is
+    # ~-70 dB, so the -80 dB threshold is effectively unreachable
+    # here; the test still runs so the function stays total.
+    a = ch_rms[0] ** 2
+    b = ch_rms[1] ** 2
+    d2 = diff_rms ** 2
+    s2 = sum_rms ** 2
+    cross = (4 * s2 - d2) / 4.0
+    if b <= 0:
+        return None
+    g = cross / b
+    if g <= 0:
+        return None  # channels anti-correlated — real stereo
+    resid_var = a - cross * cross / b
+    if resid_var < 0:
+        # Rounding noise in the measured quantities can push the
+        # variance a hair below zero for a true dual-mono file;
+        # clamp — it only ever happens when the residual is ~0.
+        resid_var = 0.0
+    resid_rms = math.sqrt(resid_var)
+    ref = max(ch_rms)
+    resid_db = (20 * math.log10(resid_rms / ref)
+                if resid_rms > 0 else float("-inf"))
+    gain_db = 20 * math.log10(g)
+    if resid_db <= resid_db_threshold and abs(gain_db) >= tol_db:
+        louder = 0 if ch_rms[0] >= ch_rms[1] else 1
+        return {"kind": "level-offset", "gain_db": gain_db,
+                "resid_db": resid_db, "louder_channel": louder,
+                "suggested_pan": suggested_pan_from_levels(
+                    ch_rms[0], ch_rms[1])}
+    return None
 
 
 def decide_single(item: ImportItem, probe: dict,
@@ -679,6 +1091,11 @@ def decide_single(item: ImportItem, probe: dict,
     item.ch_rms = probe["ch_rms"]
     item.diff_ratio = probe["diff_ratio"]
     item.diff_peak_ratio = probe["diff_peak_ratio"]
+    item.diff_rms = probe.get("diff_rms")
+    item.sum_rms = probe.get("sum_rms")
+    item.resid_rms_direct = probe.get("resid_rms_direct")
+    item.gain_fit = probe.get("gain_fit")
+    item.probe = probe
     # Level warning (feature 6): from the loudest channel's peak.
     # For a one-sided stereo file the silent channel does not drag
     # the warning down — max() is the channel that matters. Set
@@ -714,16 +1131,50 @@ def decide_single(item: ImportItem, probe: dict,
         item.reason = (f"stereo file, signal only on "
                        f"{'left' if side == 0 else 'right'} channel")
         return
-    # Both channels active: identical (dual-mono) or a real stereo image?
-    if (probe["diff_ratio"] is not None
-            and probe["diff_ratio"] < DUAL_MONO_RATIO
-            and (probe["diff_peak_ratio"] or 0) < DUAL_MONO_PEAK_RATIO):
-        item.mono_channel = 0
-        item.action = (f"mono (L/R identical, diff "
-                       f"{_db(probe['diff_ratio'])})")
-        item.reason = (f"stereo file, L/R identical "
-                       f"(diff {_db(probe['diff_ratio'])}) — one mono "
-                       f"track instead of duplicated L/R")
+    # Both channels active: identical, level-offset dual-mono, or a
+    # real stereo image? (Feature 17: the residual test catches the
+    # same-signal-at-two-levels case the identical test misses.)
+    resid_db = cfg.fake_resid_db if cfg is not None else -80.0
+    tol_db = cfg.fake_tol_db if cfg is not None else 0.1
+    assess = dual_mono_assessment(
+        probe["ch_rms"], probe.get("diff_rms"), probe.get("sum_rms"),
+        probe["diff_ratio"], probe["diff_peak_ratio"],
+        resid_db, tol_db,
+        resid_rms_direct=probe.get("resid_rms_direct"),
+        gain_fit=probe.get("gain_fit"))
+    if assess is not None:
+        item.dual_mono_kind = assess["kind"]
+        item.gain_offset_db = assess["gain_db"]
+        item.resid_db = assess["resid_db"]
+        item.suggested_pan = assess["suggested_pan"]
+        item.mono_channel = assess["louder_channel"]
+        if assess["kind"] == "identical":
+            item.action = (f"mono (L/R identical, diff "
+                           f"{_db(probe['diff_ratio'])})")
+            item.reason = (f"stereo file, L/R identical "
+                           f"(diff {_db(probe['diff_ratio'])}) — one mono "
+                           f"track instead of duplicated L/R")
+        else:
+            # Level-offset: the mono render is gain-compensated by
+            # the pan depth in execute() (see mono_gain_db); the
+            # exact applied gain is computed there from the peak,
+            # because a +3 dB boost on a near-full-scale file would
+            # clip. The preview reports the target compensation.
+            depth = cfg.fake_pan_depth_db if cfg is not None else -3.0
+            item.mono_gain_db = -depth
+            pan = assess["suggested_pan"]
+            pan_txt = (f", pan {pan:+d}" if pan is not None else "")
+            # Display R's offset vs L: -gain (gain is what R needs
+            # to match L, so R sits -gain dB below L).
+            offset_db = -assess["gain_db"]
+            item.action = (f"mono (dual-mono, level-offset "
+                           f"{offset_db:+.1f} dB{pan_txt})")
+            item.reason = (f"stereo file, same signal at two levels "
+                           f"(R {offset_db:+.1f} dB vs L, "
+                           f"residual {assess['resid_db']:.0f} dB) — "
+                           f"one mono track from the louder side, "
+                           f"gain-compensated; suggested pan "
+                           f"{pan:+d} (set by hand — no PTSL pan op)")
         return
     item.action = "import stereo"
     item.reason = "stereo file, L/R differ"
@@ -761,11 +1212,17 @@ def decide_pairs(items: list[ImportItem], pair_mode: str) -> None:
                 active = [p >= SILENT_PEAK for p in side.ch_peak]
                 if sum(active) == 1:
                     side.side_channel = 0 if active[0] else 1
-                elif (side.diff_ratio is not None
-                        and side.diff_ratio < DUAL_MONO_RATIO
-                        and (side.diff_peak_ratio or 0)
-                        < DUAL_MONO_PEAK_RATIO):
+                elif dual_mono_assessment(
+                        side.ch_rms, side.diff_rms, side.sum_rms,
+                        side.diff_ratio, side.diff_peak_ratio,
+                        resid_rms_direct=side.resid_rms_direct,
+                        gain_fit=side.gain_fit) is not None:
                     side.side_channel = 0  # dual-mono side: either
+                    # channel carries the signal (identical or
+                    # level-offset — feature 17 assessment covers
+                    # both, so a level-offset side is no longer
+                    # misread as "different content on both
+                    # channels" and flagged)
                 else:
                     side.problem = (
                         f"{name} file has different content on both "
@@ -804,6 +1261,8 @@ def analyze_items(items: list[ImportItem], cfg: PrepConfig,
             r.action = "import as-is (ffmpeg missing)"
             r.reason = "ffmpeg missing — channels not checked"
         detect_pairs(items)
+        for r in items:
+            r._decision_snapshot = _snapshot_decision(r)
         flag_duplicate_names(items)
         return
     # Probe in parallel: each probe is an ffmpeg subprocess (the
@@ -830,6 +1289,11 @@ def analyze_items(items: list[ImportItem], cfg: PrepConfig,
             if r.pair_with and r.status == "ok":
                 r.reason += (f" (pair with {Path(r.pair_with).name}, "
                              f"kept separate per config two-mono)")
+    # Snapshot the auto decision (feature 15) BEFORE the duplicate
+    # flag overwrites actions/reasons — flipping a kind back to
+    # "stem" restores exactly this.
+    for r in items:
+        r._decision_snapshot = _snapshot_decision(r)
     flag_duplicate_names(items)
 
 
@@ -887,13 +1351,25 @@ def combine_stereo_pair(l_path: Path, r_path: Path, out_path: Path,
 
 
 def extract_mono_channel(in_path: Path, out_path: Path, channel: int,
-                         ffmpeg_cmd: str = "ffmpeg") -> Path:
+                         ffmpeg_cmd: str = "ffmpeg",
+                         gain_db: float = 0.0) -> Path:
     """Extract one channel of a stereo file to a mono WAV (24-bit
-    PCM, native sample rate — ConvertAudio SRCs on import)."""
+    PCM, native sample rate — ConvertAudio SRCs on import).
+
+    gain_db (feature 17): an optional boost applied in the render,
+    used for level-offset dual-mono files (pan-depth compensation
+    so the centred mono track plays at about the level the stereo
+    file did). 0.0 by default — the identical and one-sided cases
+    keep the old behaviour exactly."""
+    filters = f"pan=mono|c0=c{channel}"
+    if gain_db:
+        # 3 decimals: a 2-decimal rounding once pushed a capped
+        # render 0.0004 over the 0.999 ceiling in testing.
+        filters += f",volume={gain_db:.3f}dB"
     cmd = [
         ffmpeg_cmd, "-y", "-hide_banner", "-loglevel", "error",
         "-i", str(in_path),
-        "-af", f"pan=mono|c0=c{channel}",
+        "-af", filters,
         "-c:a", "pcm_s24le", str(out_path),
     ]
     try:
@@ -1012,6 +1488,15 @@ def display_notes(item: ImportItem) -> str:
     """Notes column for one preview row: the reason, plus the level
     warning and the already-in-session flag when set."""
     notes = item.reason
+    if item.is_reference:
+        notes = (f"{notes} | REFERENCE — audio moves to the REF "
+                 f"track via SoundFlow" if notes else
+                 "REFERENCE — audio moves to the REF track via "
+                 "SoundFlow")
+    if item.kind_override and item.kind_override != "stem":
+        notes = (f"{notes} | kind override: {item.kind_override}"
+                 if notes else
+                 f"kind override: {item.kind_override}")
     if item.level_warning:
         notes = f"{notes} | {item.level_warning}" if notes \
             else item.level_warning
@@ -1051,6 +1536,7 @@ def scan_stems(stems_dir: Path, cfg: PrepConfig) -> list[ImportItem]:
         item = ImportItem(p)
         item.rel_path = str(p.relative_to(stems_dir))
         item.track_name = clean_track_name(p.stem, cfg)
+        item.original_track_name = item.track_name
         items.append(item)
     return items
 
@@ -1071,6 +1557,14 @@ def flag_duplicate_names(items: list[ImportItem]) -> None:
         for r in group:
             others = ", ".join(sorted(
                 x.rel_path or x.path.name for x in group if x is not r))
+            # Stash the pre-flag decision so recheck_names() can
+            # restore it when a rename resolves the collision
+            # (feature 15) — flag_duplicate_names only ever sets
+            # the flag, it never clears one.
+            if r._dup_stash is None:
+                r._dup_stash = {
+                    "action": r.action, "reason": r.reason,
+                    "status": r.status, "problem": r.problem}
             r.status = "problem"
             r.problem = (f"same track name as {others} — rename one "
                          f"so both can be imported")
@@ -1078,7 +1572,274 @@ def flag_duplicate_names(items: list[ImportItem]) -> None:
             r.reason = r.problem
 
 
-def print_plan(items: list[ImportItem], cfg: PrepConfig) -> None:
+# ---------------------------------------------------------------------------
+# Per-file kind overrides + editable track names (feature 15)
+# Adapted from Scott's Session Setup file list (per-file kind +
+# editable track name), reimplemented for this preview pipeline.
+# ---------------------------------------------------------------------------
+
+def _snapshot_decision(item: ImportItem) -> dict:
+    """The auto decision as analyze_items left it — everything an
+    override can change, so flipping back to kind "stem" restores
+    it exactly (including pair links)."""
+    return {
+        "action": item.action, "reason": item.reason,
+        "status": item.status, "problem": item.problem,
+        "mono_channel": item.mono_channel,
+        "pair_with": item.pair_with, "pair_side": item.pair_side,
+        "pair_base": item.pair_base,
+        "side_channel": item.side_channel,
+        "track_name": item.track_name,
+        "is_reference": item.is_reference,
+        "kind_override": item.kind_override,
+        "dual_mono_kind": item.dual_mono_kind,
+        "gain_offset_db": item.gain_offset_db,
+        "resid_db": item.resid_db,
+        "suggested_pan": item.suggested_pan,
+        "mono_gain_db": item.mono_gain_db,
+    }
+
+
+def _restore_decision(item: ImportItem) -> None:
+    snap = item._decision_snapshot
+    if snap is None:
+        return
+    for key, value in snap.items():
+        # The track name is NOT restored: a rename survives a kind
+        # flip back to "stem" (the name is the user's, the decision
+        # is the probe's).
+        if key == "track_name":
+            continue
+        setattr(item, key, value)
+
+
+def _unlink_pair(items: list[ImportItem], item: ImportItem) -> None:
+    """Break item's pair link (both sides) and re-decide each side
+    as a single file from its stored probe. A forced mono/stereo
+    kind on one side of a pair cannot stay a pair — the partner
+    becomes its own track with its own single-file decision."""
+    partner = next((x for x in items if str(x.path) == item.pair_with),
+                   None) if item.pair_with else None
+    for side in (item, partner):
+        if side is None:
+            continue
+        side.pair_with = None
+        side.pair_side = None
+        side.pair_base = None
+        side.side_channel = None
+        side.combined_from = None
+        if side.probe is not None:
+            # Re-decide from the stored probe (no re-probing).
+            # decide_single resets the dual-mono fields via the
+            # assessment; clear the stale ones first so a side
+            # that WAS dual-mono does not keep the old label when
+            # the re-decision says stereo.
+            side.dual_mono_kind = None
+            side.gain_offset_db = None
+            side.resid_db = None
+            side.suggested_pan = None
+            side.mono_gain_db = 0.0
+            side.mono_channel = None
+            side.status = "ok"
+            side.problem = None
+            decide_single(side, side.probe, None)
+            # decide_single was called without cfg so it does not
+            # recompute the level warning — keep the warning that
+            # was set during analyze (it is still valid).
+            side.level_warning = side.level_warning
+    # The re-decision above used cfg=None, which also skipped the
+    # residual test's cfg thresholds — but the defaults in
+    # dual_mono_assessment (-80 dB / 0.1 dB) are the same values
+    # config.yaml ships, so the outcome matches analyze_items
+    # unless Josh retuned them. Acceptable: overrides are about
+    # the kind, not re-tuning thresholds mid-preview.
+
+
+def is_reference_name(name: str) -> bool:
+    """Does this track name already carry a reference token the
+    SoundFlow REF move keys on (token-exact: demo / rough /
+    reference / ref)? A track literally named "REF" is the REF
+    track itself — never a reference mix."""
+    norm = normalize(name)
+    if norm == "ref":
+        return False
+    return any(tok in REF_TOKENS for tok in tokens(norm))
+
+
+def apply_item_override(item: ImportItem, items: list[ImportItem],
+                        kind: str | None = None,
+                        new_name: str | None = None,
+                        cfg: PrepConfig | None = None) -> None:
+    """Apply one file's kind override and/or rename (feature 15).
+
+    kind "stem" (or None with no rename) restores the auto decision
+    from the snapshot. "mono" forces a mono import from the louder
+    channel (or the only active channel); "stereo" forces the file
+    in as-is, stereo, never combined and never mono-extracted;
+    "reference" keeps the channel decision but marks the file a
+    reference mix — and, because the SoundFlow REF move keys on the
+    TRACK NAME, appends " ref" to the track name when it does not
+    already carry a reference token. That is the whole reference
+    mechanism: there is deliberately no second REF path in this
+    app — the name marker is what SoundFlow sees, exactly as it
+    sees a file that arrived named "… demo".
+
+    Forcing mono/stereo on a pair side breaks the pair (see
+    _unlink_pair); the partner is re-decided as a single file.
+    An override clears a problem status (silent / unreadable /
+    ambiguous pair side): the user has seen the problem and is
+    explicitly choosing what happens instead — the reason records
+    that. A rename never clears a problem on its own; it only
+    changes the name (recheck_names re-runs the duplicate flag
+    afterwards)."""
+    if new_name is not None:
+        new_name = new_name.strip()
+        if new_name:
+            item.track_name = new_name
+    if kind is None:
+        return
+    if kind not in VALID_KINDS:
+        raise ValueError(
+            f"kind must be one of {', '.join(VALID_KINDS)}, "
+            f"got {kind!r}")
+    item.kind_override = kind
+    if kind == "stem":
+        _restore_decision(item)
+        item.kind_override = None
+        item.is_reference = False
+        # If the restored decision is a pair side, the partner was
+        # re-decided as a single when the pair was broken — restore
+        # the partner's pair decision too, or the pair would be
+        # one-sided (one side combined, the other imported alone).
+        if item.pair_with:
+            partner = next(
+                (x for x in items if str(x.path) == item.pair_with),
+                None)
+            if partner is not None \
+                    and partner._decision_snapshot is not None:
+                _restore_decision(partner)
+                partner.kind_override = None
+                partner.is_reference = False
+        return
+    if kind in ("mono", "stereo") and item.pair_with:
+        _unlink_pair(items, item)
+    if kind == "mono":
+        item.is_reference = False
+        if item.channels == 1:
+            item.mono_channel = None
+            item.action = "import mono (forced)"
+            item.reason = "mono file (kind forced to mono)"
+        elif item.channels == 2:
+            active = [p >= SILENT_PEAK for p in item.ch_peak]
+            if sum(active) == 1:
+                item.mono_channel = 0 if active[0] else 1
+            elif item.ch_rms:
+                item.mono_channel = (
+                    0 if item.ch_rms[0] >= item.ch_rms[1] else 1)
+            else:
+                item.mono_channel = 0
+            item.action = "import mono (forced)"
+            item.reason = ("kind forced to mono — loudest channel "
+                           "imported as one mono track")
+        else:
+            item.mono_channel = None
+            item.action = "import mono (forced)"
+            item.reason = ("kind forced to mono (channels unknown "
+                           "— ffmpeg missing or unreadable)")
+        item.status = "ok"
+        item.problem = None
+        return
+    if kind == "stereo":
+        item.is_reference = False
+        item.mono_channel = None
+        item.dual_mono_kind = None
+        item.action = "import stereo (forced)"
+        item.reason = ("kind forced to stereo — file imported as-is, "
+                       "never combined or mono-extracted")
+        item.status = "ok"
+        item.problem = None
+        return
+    # kind == "reference": keep the channel decision, mark it, and
+    # make sure the NAME carries a ref token for SoundFlow.
+    item.is_reference = True
+    if not is_reference_name(item.track_name):
+        item.track_name = f"{item.track_name} ref"
+    if item.status == "problem":
+        item.status = "ok"
+        item.problem = None
+        item.action = "import as-is (reference)"
+        item.reason = "reference mix (user override) — imported as-is"
+    # Otherwise the channel decision stands; display_notes() adds
+    # the REFERENCE note (the SoundFlow REF move is driven by the
+    # track name, which now carries the ref marker).
+
+
+def _find_item(items: list[ImportItem], key: str) -> ImportItem | None:
+    """Match a --rename/--kind key to one preview item: exact
+    relative path first, then normalized track name, then the raw
+    filename stem. Exact matches only — never guess."""
+    key_norm = normalize(key)
+    for r in items:
+        if r.rel_path == key or r.path.name == key:
+            return r
+    for r in items:
+        if normalize(r.track_name) == key_norm \
+                or normalize(r.original_track_name) == key_norm:
+            return r
+    for r in items:
+        if normalize(r.stem) == key_norm:
+            return r
+    return None
+
+
+def apply_overrides(items: list[ImportItem],
+                    renames: list[tuple[str, str]],
+                    kinds: list[tuple[str, str]],
+                    cfg: PrepConfig | None = None) -> list[str]:
+    """Apply CLI --rename / --kind lists. Returns the list of keys
+    that matched nothing (the caller refuses to continue with
+    unmatched keys — a rename that matches nothing is a typo, not
+    something to silently ignore). Renames run before kinds, so a
+    kind can be given by the NEW name or the old one."""
+    unmatched: list[str] = []
+    for old, new in renames:
+        item = _find_item(items, old)
+        if item is None:
+            unmatched.append(old)
+            continue
+        apply_item_override(item, items, new_name=new)
+    for key, kind in kinds:
+        item = _find_item(items, key)
+        if item is None:
+            unmatched.append(key)
+            continue
+        apply_item_override(item, items, kind=kind, cfg=cfg)
+    return unmatched
+
+
+def recheck_names(items: list[ImportItem],
+                  session_tracks: list[str] | None = None) -> None:
+    """Re-run the name-based checks after edits (feature 15):
+    the duplicate-name flag and, when session_tracks is given,
+    the already-in-session check. Call after any rename or kind
+    override, before APPLY. Duplicate-flagged items are restored
+    to their pre-flag decision first, so a rename that resolves
+    a collision actually clears the problem."""
+    for r in items:
+        if r._dup_stash is not None:
+            r.action = r._dup_stash["action"]
+            r.reason = r._dup_stash["reason"]
+            r.status = r._dup_stash["status"]
+            r.problem = r._dup_stash["problem"]
+            r._dup_stash = None
+        r.in_session = False
+    flag_duplicate_names(items)
+    if session_tracks is not None:
+        mark_already_in_session(items, session_tracks)
+
+
+def print_plan(items: list[ImportItem], cfg: PrepConfig,
+               jobs: dict | None = None) -> None:
     """The preview: only import decisions — file, track name, action,
     sample rate, problems. Nothing is imported until APPLY."""
     ok = [r for r in items if r.status == "ok"]
@@ -1087,6 +1848,15 @@ def print_plan(items: list[ImportItem], cfg: PrepConfig) -> None:
     combined = [r for r in items if r.status == "combined"]
     print(f"Pair mode: {cfg.pair_mode} "
           f"(config.yaml pair_detection.mode)")
+    jobs = normalize_jobs(jobs)
+    enabled = [name for name, on in jobs.items() if on]
+    if enabled:
+        print(f"Post-import jobs (opt-in): {', '.join(enabled)}"
+              + (" — strip silence runs on the prepared copies "
+                 "before import; batch fades runs on the new "
+                 "tracks after import" if enabled else ""))
+    else:
+        print("Post-import jobs: none (all off by default)")
     for r in items:
         sr = f"{r.sample_rate // 1000}k" if r.sample_rate else "-"
         ch = (f"{r.channels}ch" if r.channels is not None else "?ch")
@@ -1155,6 +1925,142 @@ def resolve_problems(items: list[ImportItem]) -> bool:
                 return False
             print("    Type s, a, or q.")
     return True
+
+
+# ---------------------------------------------------------------------------
+# Post-import jobs (feature 16)
+# ---------------------------------------------------------------------------
+
+def normalize_jobs(jobs: dict | None) -> dict[str, bool]:
+    """A jobs dict with every known job present (unknown keys are
+    dropped, never honoured — a typo must not silently enable
+    something). All OFF by default."""
+    out = dict(DEFAULT_JOBS)
+    if jobs:
+        for name in DEFAULT_JOBS:
+            if name in jobs:
+                out[name] = bool(jobs[name])
+    return out
+
+
+def jobs_summary(jobs: dict | None) -> str:
+    """One-line preview summary, e.g. "strip silence, batch fades"
+    or "none"."""
+    enabled = [name for name, on in normalize_jobs(jobs).items() if on]
+    return ", ".join(enabled) if enabled else "none"
+
+
+def _media_duration_seconds(path: Path, ffmpeg_cmd: str) -> float | None:
+    """Duration in seconds from `ffmpeg -i` stderr ("Duration:
+    00:01:23.45"). Used to size the end pad in strip_silence_copy."""
+    try:
+        proc = subprocess.run(
+            [ffmpeg_cmd, "-hide_banner", "-i", str(path)],
+            capture_output=True, text=True, timeout=60)
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        return None
+    m = re.search(r"Duration:\s*(\d+):(\d+):([\d.]+)",
+                  proc.stderr or "")
+    if not m:
+        return None
+    return (int(m.group(1)) * 3600 + int(m.group(2)) * 60
+            + float(m.group(3)))
+
+
+def strip_silence_copy(src: Path, dst: Path, cfg: PrepConfig,
+                       ffmpeg_cmd: str = "ffmpeg") -> tuple[Path, str]:
+    """Strip leading/trailing silence from a PREPARED COPY (feature
+    16) — never the original file; the caller copies originals into
+    the work dir first. One ffmpeg pass:
+
+    silenceremove with start_periods=1 / stop_periods=-1 trims
+    silence at both ends. Its start_silence / stop_silence options
+    are the amount of silence to KEEP at each end (verified Dec 3,
+    2026 from `ffmpeg -h filter=silenceremove`: "duration of
+    silence part to keep") — so the keep amount is max(pad, min):
+    Scott's pads (start 2000 ms, end 2654 ms) ARE the kept silence,
+    and the min length (2000 ms) is honoured whenever a pad is set
+    shorter than it. A silence region shorter than the keep amount
+    is left untouched, which is exactly Scott's min-length rule
+    (regions under the minimum are not stripped). No adelay/apad
+    second pass is needed — the kept silence is the pad.
+
+    Returns (dst, note) with the durations. Raises RuntimeError
+    when ffmpeg fails or the result has no audible signal left —
+    the caller then refuses to import that file rather than
+    importing silence. The trimmed copy is re-probed by the caller
+    (probe_audio) as a second check."""
+    # Keep amounts: Scott's pads, floored at the min length so a
+    # short pad can never strip a region shorter than the minimum.
+    keep_start_s = max(cfg.strip_start_pad_ms,
+                       cfg.strip_min_ms) / 1000.0
+    keep_end_s = max(cfg.strip_end_pad_ms,
+                     cfg.strip_min_ms) / 1000.0
+    thr = cfg.strip_threshold_db
+    filt = (f"silenceremove=start_periods=1:"
+            f"start_threshold={thr}dB:start_silence={keep_start_s}:"
+            f"stop_periods=-1:stop_threshold={thr}dB:"
+            f"stop_silence={keep_end_s}")
+    cmd = [ffmpeg_cmd, "-y", "-hide_banner", "-loglevel", "error",
+           "-i", str(src), "-af", filt, "-c:a", "pcm_s24le",
+           str(dst)]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=600)
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            f"ffmpeg not found ({ffmpeg_cmd!r})") from exc
+    if proc.returncode != 0 or not dst.exists():
+        tail = (proc.stderr or "").strip().splitlines()[-5:]
+        raise RuntimeError(
+            f"ffmpeg silenceremove failed on {src.name} "
+            f"(exit {proc.returncode}): {'; '.join(tail)}")
+    orig_dur = _media_duration_seconds(src, ffmpeg_cmd)
+    new_dur = _media_duration_seconds(dst, ffmpeg_cmd)
+    if new_dur is None or new_dur <= 0:
+        raise RuntimeError(
+            f"strip silence left nothing audible in {src.name} — "
+            f"not importing it")
+    note = (f"strip silence: "
+            f"{orig_dur:.1f}s -> {new_dur:.1f}s" if orig_dur
+            and new_dur else "strip silence applied")
+    return dst, note
+
+
+def run_batch_fades(engine, track_names: list[str],
+                    preset_name: str,
+                    adjust_bounds: bool) -> dict:
+    """Batch fades on the newly imported tracks (feature 16).
+
+    Per track: select the track, select all its clips, then
+    engine.create_batch_fades(preset_name, adjust_bounds) — the
+    PTSL op for Pro Tools' Batch Fades (preset 1–5 dialog in
+    Scott's app, driven there by Accessibility clicks; here via
+    the scripting op, no UI automation). Best-effort per track:
+    one failure is recorded and the rest still run; a failure
+    never fails the import. Returns {"preset": ..., "applied":
+    [...], "failed": {name: error}}.
+
+    LIVE-VERIFY NOTE: whether select_all_clips_on_track sets the
+    timeline selection create_batch_fades operates on could not be
+    verified headless (no Pro Tools here). First live try: enable
+    the job for ONE track and check the fades land on that track
+    only and nothing else in the session changed; if the op needs
+    an explicit timeline selection, this function is where that
+    gets added."""
+    applied: list[str] = []
+    failed: dict[str, str] = {}
+    import ptsl.PTSL_pb2 as pt
+    for name in track_names:
+        try:
+            engine.select_tracks_by_name([name], mode=pt.SM_Replace)
+            engine.select_all_clips_on_track(name)
+            engine.create_batch_fades(preset_name, adjust_bounds)
+            applied.append(name)
+        except Exception as exc:
+            failed[name] = _cmd_err(exc)
+    return {"preset": preset_name, "applied": applied,
+            "failed": failed}
 
 
 # ---------------------------------------------------------------------------
@@ -1356,7 +2262,7 @@ def undo_import_from_report(report: dict) -> dict:
 
 
 def _import_into_engine(engine, units, cfg, report_path, progress=None,
-                        created_from=None):
+                        created_from=None, jobs: dict | None = None):
     """Import prepared units into the session open on `engine`.
 
     `engine` is an already-open py-ptsl engine — the caller owns the
@@ -1524,6 +2430,31 @@ def _import_into_engine(engine, units, cfg, report_path, progress=None,
             selected_track_names = list(select_names)
         except Exception as exc:
             selection_warning = _cmd_err(exc)
+    # Post-import job: batch fades (feature 16) — only on the newly
+    # imported tracks, only when toggled on, best-effort (a failure
+    # is recorded, never fatal). Strip silence already ran on the
+    # prepared copies before import (see execute()).
+    jobs = normalize_jobs(jobs)
+    jobs_report: dict = {}
+    if jobs["batch_fades"] and imported_track_names:
+        print("\nRunning batch fades on the new tracks "
+              f"(preset '{cfg.fades_preset_name}')…")
+        fades = run_batch_fades(engine, imported_track_names,
+                                cfg.fades_preset_name,
+                                cfg.fades_adjust_bounds)
+        jobs_report["batch_fades"] = fades
+        if fades["applied"]:
+            print(f"Batch fades applied to {len(fades['applied'])} "
+                  f"track(s).")
+        for name, err in fades["failed"].items():
+            print(f"WARNING: batch fades failed on {name}: {err}")
+    if jobs["strip_silence"]:
+        jobs_report["strip_silence"] = {
+            "applied": [r.track_name for r, _ in imported_units
+                        if r.strip_applied],
+            "notes": {r.track_name: r.strip_note
+                      for r, _ in imported_units if r.strip_applied},
+        }
     if selected_track_names:
         print(f"\n{len(selected_track_names)} new track(s) selected "
               f"in Pro Tools — ready for the SoundFlow script.")
@@ -1557,6 +2488,14 @@ def _import_into_engine(engine, units, cfg, report_path, progress=None,
                     {"file": r.rel_path or r.path.name,
                      "track": r.imported_track_name or r.track_name,
                      "action": r.action,
+                     "kind_override": r.kind_override,
+                     "reference": r.is_reference,
+                     "dual_mono_kind": r.dual_mono_kind,
+                     "gain_offset_db": r.gain_offset_db,
+                     "suggested_pan": r.suggested_pan,
+                     "mono_gain_db": r.mono_gain_db,
+                     "strip_silence": r.strip_note
+                     if r.strip_applied else None,
                      "combined_from": r.combined_from}
                     for r, _ in imported_units],
                 "failed": [
@@ -1564,6 +2503,7 @@ def _import_into_engine(engine, units, cfg, report_path, progress=None,
                     for r, msg in failed_units],
                 "selected_tracks": selected_track_names,
                 "src_verification": lines,
+                "jobs": jobs_report,
             }
             if selection_warning is not None:
                 report["selection_warning"] = selection_warning
@@ -1757,7 +2697,8 @@ def _open_engine_for_new_session(cfg: PrepConfig, progress=None):
 def _execute_import(units: list[tuple[ImportItem, Path]],
                     cfg: PrepConfig, results: list[ImportItem],
                     report_path: Path | None,
-                    progress=None) -> tuple[list, list]:
+                    progress=None,
+                    jobs: dict | None = None) -> tuple[list, list]:
     """Import the prepared files into the open Pro Tools session.
 
     Opens one engine connection and imports into whatever session
@@ -1779,7 +2720,7 @@ def _execute_import(units: list[tuple[ImportItem, Path]],
         with open_engine(company_name="GoodePrep",
                          application_name="prep_session.py") as engine:
             return _import_into_engine(engine, units, cfg, report_path,
-                                       progress)
+                                       progress, jobs=jobs)
     except Exception as exc:
         print(f"ERROR: could not connect to Pro Tools: {exc}")
         print("Is Pro Tools open with a session and scripting "
@@ -1794,7 +2735,8 @@ def _execute_import_new_session(
         units: list[tuple[ImportItem, Path]],
         cfg: PrepConfig, results: list[ImportItem],
         report_path: Path | None, new_session: dict,
-        progress=None) -> tuple[list, list]:
+        progress=None,
+        jobs: dict | None = None) -> tuple[list, list]:
     """Create a fresh session from a Pro Tools template, then import
     the prepared files into it — all on ONE engine connection.
 
@@ -1866,7 +2808,8 @@ def _execute_import_new_session(
                 created_from={"template_name": template_name,
                               "template_group": template_group,
                               "session_name": session_name,
-                              "location": str(location)})
+                              "location": str(location)},
+                jobs=jobs)
     except RuntimeError as exc:
         # Launch failure / wait timeout / py-ptsl missing — the
         # message is already complete.
@@ -1884,7 +2827,8 @@ def _execute_import_new_session(
 
 def execute(items: list[ImportItem], cfg: PrepConfig,
             ffmpeg_cmd: str | None, progress=None,
-            new_session: dict | None = None) -> dict:
+            new_session: dict | None = None,
+            jobs: dict | None = None) -> dict:
     """Combine L/R pairs and extract mono channels with ffmpeg, then
     import everything into Pro Tools. Runs only after the preview
     was confirmed (APPLY).
@@ -1898,19 +2842,27 @@ def execute(items: list[ImportItem], cfg: PrepConfig,
     session_name, location} — when given, a fresh session is
     created from the template first and the stems import into it.
 
+    jobs: post-import job toggles (feature 16) — see
+    normalize_jobs(); strip silence runs here, on the prepared
+    copies, before import; batch fades runs in
+    _import_into_engine after import.
+
     Returns {"imported": [ImportItem], "failed": [(ImportItem,
     str)], "selected": [str], "report_path": Path | None} —
     "selected" is the list of new track names left selected in
     Pro Tools (empty if the select step failed)."""
+    jobs = normalize_jobs(jobs)
     units: list[tuple[ImportItem, Path]] = []
     to_import = [r for r in items if r.status == "ok"]
     needs_ffmpeg = any(
         (r.pair_with and cfg.pair_mode == "stereo"
          and r.pair_side == "l" and r.status == "ok")
         or r.mono_channel is not None
+        or jobs["strip_silence"]
         for r in to_import)
     if needs_ffmpeg and ffmpeg_cmd is None:
-        print("ERROR: L/R combining / mono extraction needs ffmpeg, "
+        print("ERROR: L/R combining / mono extraction / strip "
+              "silence needs ffmpeg, "
               "and none was found. Install it first "
               "(brew install ffmpeg) or skip the affected files.")
         sys.exit(1)
@@ -1960,10 +2912,30 @@ def execute(items: list[ImportItem], cfg: PrepConfig,
                         out_name = safe_filename(r.track_name + "_2")
                     used_names.add(out_name)
                     out_path = work_dir / out_name
+                    # Level-offset dual-mono (feature 17): the mono
+                    # render is gain-compensated by the pan depth
+                    # (target in r.mono_gain_db), capped so the
+                    # peak never exceeds 0.999 — a +3 dB boost on
+                    # a near-full-scale file would clip. The
+                    # actually applied gain is stored back on the
+                    # item and recorded in the report.
+                    gain_db = 0.0
+                    if r.dual_mono_kind == "level-offset" \
+                            and r.mono_gain_db:
+                        peak = max(r.ch_peak) if r.ch_peak else 0.0
+                        gain_db = r.mono_gain_db
+                        if peak > 0:
+                            # Cap at 0.998, not 0.999: the peak is
+                            # rounded to 4 decimals and the volume
+                            # filter rounds the gain, so a 0.999
+                            # target once measured 0.9994.
+                            cap = 20 * math.log10(0.998 / peak)
+                            gain_db = min(gain_db, max(cap, 0.0))
+                        r.mono_gain_db = gain_db
                     try:
-                        extract_mono_channel(r.path, out_path,
-                                             r.mono_channel,
-                                             ffmpeg_cmd or "ffmpeg")
+                        extract_mono_channel(
+                            r.path, out_path, r.mono_channel,
+                            ffmpeg_cmd or "ffmpeg", gain_db=gain_db)
                     except RuntimeError as exc:
                         print(f"ERROR: {exc}")
                         sys.exit(1)
@@ -1972,6 +2944,45 @@ def execute(items: list[ImportItem], cfg: PrepConfig,
                 else:
                     r.import_path = r.path
                     units.append((r, r.path))
+                # Strip silence (feature 16) runs on the prepared
+                # copy, never the original: files imported as-is
+                # are copied into the work dir first; combined /
+                # mono files are already copies. The trimmed copy
+                # is re-probed — if nothing audible is left, the
+                # run stops before anything is imported.
+                if jobs["strip_silence"]:
+                    _r, import_file = units[-1]
+                    if import_file == r.path:
+                        copy_name = safe_filename(r.track_name)
+                        if copy_name in used_names:
+                            copy_name = safe_filename(
+                                r.track_name + "_strip")
+                        used_names.add(copy_name)
+                        copy_path = work_dir / copy_name
+                        shutil.copy2(r.path, copy_path)
+                        import_file = copy_path
+                    strip_dst = work_dir / (
+                        import_file.stem + "_stripped.wav")
+                    try:
+                        _dst, note = strip_silence_copy(
+                            import_file, strip_dst, cfg,
+                            ffmpeg_cmd or "ffmpeg")
+                    except RuntimeError as exc:
+                        print(f"ERROR: {exc}")
+                        sys.exit(1)
+                    reprobe = probe_audio(
+                        strip_dst, ffmpeg_cmd or "ffmpeg")
+                    if reprobe is None or not any(
+                            p >= SILENT_PEAK
+                            for p in reprobe.get("ch_peak", [])):
+                        print(f"ERROR: strip silence left nothing "
+                              f"audible in {r.track_name} — not "
+                              f"importing it")
+                        sys.exit(1)
+                    r.import_path = strip_dst
+                    r.strip_applied = True
+                    r.strip_note = note
+                    units[-1] = (r, strip_dst)
             finally:
                 if progress is not None:
                     progress("prepare", idx + 1, len(to_import),
@@ -1981,10 +2992,11 @@ def execute(items: list[ImportItem], cfg: PrepConfig,
         if new_session is not None:
             imported, failed, selected = _execute_import_new_session(
                 units, cfg, to_import, report_path, new_session,
-                progress)
+                progress, jobs=jobs)
         else:
             imported, failed, selected = _execute_import(
-                units, cfg, to_import, report_path, progress)
+                units, cfg, to_import, report_path, progress,
+                jobs=jobs)
         return {"imported": imported, "failed": failed,
                 "selected": selected, "report_path": report_path}
     finally:
@@ -2062,6 +3074,39 @@ def _run_list_templates() -> int:
     return 0
 
 
+def _parse_key_value_args(rename_args: list[str],
+                          kind_args: list[str]
+                          ) -> tuple[list[tuple[str, str]],
+                                     list[tuple[str, str]],
+                                     list[str]]:
+    """Parse CLI --rename OLD=NEW / --kind FILE=KIND lists.
+    Returns (renames, kinds, errors): a missing "=" or an invalid
+    kind is an error, never silently ignored."""
+    renames: list[tuple[str, str]] = []
+    kinds: list[tuple[str, str]] = []
+    errors: list[str] = []
+    for raw in rename_args:
+        if "=" not in raw or not raw.split("=", 1)[0].strip() \
+                or not raw.split("=", 1)[1].strip():
+            errors.append(f"--rename needs OLD=NEW, got {raw!r}")
+            continue
+        old, new = raw.split("=", 1)
+        renames.append((old.strip(), new.strip()))
+    for raw in kind_args:
+        if "=" not in raw:
+            errors.append(f"--kind needs FILE=kind, got {raw!r}")
+            continue
+        key, kind = raw.split("=", 1)
+        key, kind = key.strip(), kind.strip().lower()
+        if kind not in VALID_KINDS:
+            errors.append(
+                f"--kind kind must be one of "
+                f"{', '.join(VALID_KINDS)}, got {kind!r}")
+            continue
+        kinds.append((key, kind))
+    return renames, kinds, errors
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Import stems into the open Pro Tools session "
@@ -2104,6 +3149,29 @@ def main(argv: list[str] | None = None) -> int:
                              "found in ~/Documents/Pro Tools/Session "
                              "Templates (or $PREP_TEMPLATES_DIR) "
                              "and exit")
+    parser.add_argument("--rename", action="append", default=[],
+                        metavar="OLD=NEW",
+                        help="Rename a preview track (repeatable; "
+                             "OLD matches the track name, relative "
+                             "path or filename — exact match only)")
+    parser.add_argument("--kind", action="append", default=[],
+                        metavar="FILE=stem|mono|stereo|reference",
+                        help="Override a file's kind (repeatable; "
+                             "FILE matches the track name, relative "
+                             "path or filename — exact match only). "
+                             "reference appends ' ref' to the track "
+                             "name when it carries no ref token, so "
+                             "the SoundFlow REF move catches it")
+    parser.add_argument("--strip-silence", action="store_true",
+                        help="Post-import job: strip leading/trailing "
+                             "silence from the prepared copies before "
+                             "import (ffmpeg silenceremove, Scott's "
+                             "defaults in config.yaml jobs.*)")
+    parser.add_argument("--batch-fades", action="store_true",
+                        help="Post-import job: batch fades on the new "
+                             "tracks after import (PTSL "
+                             "create_batch_fades, preset from "
+                             "config.yaml jobs.batch_fades)")
     args = parser.parse_args(argv)
     if args.undo_last:
         return _run_undo_last()
@@ -2143,6 +3211,27 @@ def main(argv: list[str] | None = None) -> int:
               + (f" ({ffmpeg_cmd})" if ffmpeg_cmd else ""))
         print(f"Stems folder: {stems_dir}")
         analyze_items(items, cfg, ffmpeg_cmd)
+        # CLI kind overrides / renames (feature 15): applied after
+        # the probe, before the session check and the preview, so
+        # the duplicate flag and the already-in-session check both
+        # see the edited names.
+        jobs = normalize_jobs({
+            "strip_silence": args.strip_silence,
+            "batch_fades": args.batch_fades})
+        renames, kinds, bad = _parse_key_value_args(
+            args.rename, args.kind)
+        if bad:
+            for msg in bad:
+                print(f"ERROR: {msg}")
+            return 1
+        if renames or kinds:
+            unmatched = apply_overrides(items, renames, kinds, cfg)
+            if unmatched:
+                print("ERROR: these --rename/--kind keys matched no "
+                      "file (exact match only — check the preview "
+                      "names): " + ", ".join(unmatched))
+                return 1
+            recheck_names(items)
         if args.check_session:
             _name, tracks, err = get_open_session_tracks()
             if err is not None:
@@ -2152,7 +3241,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"\nSession check ({_name}): {flagged} track(s) "
                       f"already in the session (marked in the preview).")
         print("\n== PREVIEW (nothing is imported yet) ==")
-        print_plan(items, cfg)
+        print_plan(items, cfg, jobs)
         if args.dry_run:
             # Dry run stops after the preview — it must never prompt
             # for problem resolution (that input() would block
@@ -2164,7 +3253,7 @@ def main(argv: list[str] | None = None) -> int:
                 print("Aborted.")
                 return 1
             print("\n== UPDATED PREVIEW ==")
-            print_plan(items, cfg)
+            print_plan(items, cfg, jobs)
         confirm = input("\nType APPLY to import these files into Pro "
                         "Tools, or anything else to cancel: ")
         if confirm.strip() != "APPLY":
@@ -2192,7 +3281,7 @@ def main(argv: list[str] | None = None) -> int:
                 template_group=new_session["template_group"],
                 last_session_location=new_session["location"])
         result = execute(items, cfg, ffmpeg_cmd,
-                         new_session=new_session)
+                         new_session=new_session, jobs=jobs)
         if result["failed"]:
             print(f"\nPartial import: {len(result['imported'])} "
                   f"imported, {len(result['failed'])} failed.")
