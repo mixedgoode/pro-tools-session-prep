@@ -108,31 +108,43 @@ local function waitFor(fn, timeout)
     return nil
 end
 
--- Find the first AXMenu under the app element that is NOT part of the
--- menu bar. The menu bar's Apple menu is always present as an AXMenu in
--- the app tree, so a naive first-match grabs it instead of the context
--- or popup menu that just opened. Context menus are NOT under AXMenuBar.
+-- Find an open context/popup menu. Context menus are direct children
+-- of the app element (role AXMenu); the menu bar is AXMenuBar, not
+-- AXMenu — so a direct-children check is both correct and CHEAP.
+-- (The first version did a full recursive tree walk on every poll
+-- while waiting, which in a 130-track session blew past the `hs -c`
+-- reply timeout. Never walk the whole tree to find a menu.)
 local function findOpenMenu(ax)
+    local ok, children = pcall(function()
+        return ax:attributeValue("AXChildren")
+    end)
+    if ok and children then
+        for _, child in ipairs(children) do
+            if attr(child, "AXRole") == "AXMenu" then return child end
+        end
+    end
+    -- Fallback: one bounded recursive search (depth <= 3), skipping
+    -- anything under AXMenuBar.
     local found = nil
-    local function search(el, inMenuBar)
-        if found or not el then return end
+    local function search(el, inMenuBar, depth)
+        if found or not el or depth > 3 then return end
         local role = attr(el, "AXRole")
         if role == "AXMenuBar" then inMenuBar = true end
         if role == "AXMenu" and not inMenuBar then
             found = el
             return
         end
-        local ok, children = pcall(function()
+        local ok2, kids = pcall(function()
             return el:attributeValue("AXChildren")
         end)
-        if ok and children then
-            for _, child in ipairs(children) do
-                search(child, inMenuBar)
+        if ok2 and kids then
+            for _, child in ipairs(kids) do
+                search(child, inMenuBar, depth + 1)
                 if found then return end
             end
         end
     end
-    search(ax, false)
+    search(ax, false, 0)
     return found
 end
 
@@ -406,6 +418,9 @@ function goode.diagnose()
     local app = ptApp()
     app:activate()
     sleep(0.5)
+    -- Dismiss any menu left open by a previous run.
+    hs.eventtap.keyStroke({}, "escape")
+    sleep(0.3)
     local wins = attr(ax, "AXWindows") or {}
     add("WINDOWS:")
     for _, w in ipairs(wins) do
