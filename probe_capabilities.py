@@ -200,6 +200,7 @@ def main(argv: list[str] | None = None) -> int:
                     track_name=PROBE_NAME,
                     track_format=pt.TF_Stereo,
                     track_type=pt.TT_Audio,
+                    track_timebase=pt.TTB_Samples,
                     insertion_point_position=pt.TIPoint_After,
                     insertion_point_track_name=anchor,
                 )
@@ -210,7 +211,8 @@ def main(argv: list[str] | None = None) -> int:
                       f"create ...")
                 engine.create_new_tracks(
                     number_of_tracks=1, track_name=PROBE_NAME,
-                    track_format=pt.TF_Stereo, track_type=pt.TT_Audio)
+                    track_format=pt.TF_Stereo, track_type=pt.TT_Audio,
+                    track_timebase=pt.TTB_Samples)
             created = find_tracks(engine, PROBE_NAME)
             if not created:
                 print("[4] FAIL — probe track was not created.")
