@@ -709,13 +709,84 @@ def _ptsl_ops():
         CId_SetTrackMainOutputAssignments
 
 
-def resolve_palette(engine, cfg: PrepConfig) -> dict[str, int]:
+# Reference RGB values for the color names used in config.yaml.
+# Pro Tools' palette has no light tints, so pink uses a hot-pink
+# reference — it still lands on a distinct pink-ish swatch rather
+# than colliding with red or magenta.
+_COLOR_RGB: dict[str, tuple[int, int, int]] = {
+    "red": (255, 0, 0),
+    "dark red": (139, 0, 0),
+    "orange": (255, 165, 0),
+    "yellow": (255, 255, 0),
+    "green": (0, 128, 0),
+    "teal": (0, 128, 128),
+    "purple": (128, 0, 128),
+    "magenta": (255, 0, 255),
+    "pink": (255, 105, 180),
+    "gold": (255, 215, 0),
+}
+
+
+def _palette_entry_rgb(entry: str) -> tuple[int, int, int] | None:
+    """Parse one GetColorPalette entry to (R, G, B).
+
+    Pro Tools returns entries as '#AARRGGBB' (alpha first) — verified
+    live Dec 2, 2026: the 69-entry palette decodes to a sensible hue
+    wheel that way, and the default new-track color '#ff13355f'
+    decodes to dark slate blue (19, 53, 95), which is what new tracks
+    actually look like. A plain '#RRGGBB' entry is handled too.
+    """
+    h = entry.strip().lstrip("#")
+    try:
+        if len(h) == 8:  # AARRGGBB
+            return (int(h[2:4], 16), int(h[4:6], 16), int(h[6:8], 16))
+        if len(h) == 6:  # RRGGBB
+            return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+    except ValueError:
+        return None
+    return None
+
+
+def match_color_to_palette(color: str,
+                           palette: list[str]) -> int | None:
+    """Nearest palette index for a config color name, by RGB distance.
+
+    Returns None only when the palette has no parseable entries at
+    all, or the name is unknown and matches no entry by name either.
+    """
+    rgbs = [(i, _palette_entry_rgb(e)) for i, e in enumerate(palette)]
+    rgbs = [(i, rgb) for i, rgb in rgbs if rgb is not None]
+    if not rgbs:
+        return None
+    ref = _COLOR_RGB.get(color.lower())
+    if ref is not None:
+        ranked = sorted(
+            rgbs,
+            key=lambda ir: sum((a - b) ** 2 for a, b in zip(ir[1], ref)))
+        return ranked[0][0]
+    # Unknown name: fall back to the old exact/substring name match.
+    for i, entry in enumerate(palette):
+        if entry.lower() == color.lower():
+            return i
+    for i, entry in enumerate(palette):
+        if color.lower() in entry.lower():
+            return i
+    return None
+
+
+def resolve_palette(engine, cfg: PrepConfig
+                    ) -> tuple[dict[str, int], list[str]]:
     """Map config color names -> Pro Tools palette indices, at runtime.
 
-    TODO (verify live): the exact strings GetColorPalette returns
-    (names? hex?) are unconfirmed. Matching is case-insensitive
-    exact-then-substring; anything unresolvable is reported, and the
-    affected tracks are left uncolored rather than miscolored.
+    GetColorPalette returns hex strings, NOT names, so the old
+    exact/substring name matching never matched anything and every
+    track was left uncolored (found live Dec 2, 2026: all 9 colors
+    warned "no palette entry"). Matching is now nearest-RGB against
+    the hex entries, with distinct indices per color (on a collision
+    the later color takes its next-nearest unused index).
+    Returns (mapping, palette) — the palette is returned too so the
+    verification step can compare the session color against the hex
+    that was actually set, not the color name.
     """
     import ptsl.PTSL_pb2 as pt
 
@@ -726,26 +797,32 @@ def resolve_palette(engine, cfg: PrepConfig) -> dict[str, int]:
     print("\nPro Tools track palette "
           f"({len(palette)} entries): {palette}")
     mapping: dict[str, int] = {}
+    used: set[int] = set()
     wanted = sorted({f["color"] for f in cfg.folders.values()})
     for color in wanted:
-        idx = None
-        for i, entry in enumerate(palette):
-            if entry.lower() == color.lower():
-                idx = i
-                break
-        if idx is None:
-            for i, entry in enumerate(palette):
-                if color.lower() in entry.lower():
-                    idx = i
-                    break
+        idx = match_color_to_palette(color, palette)
+        if idx is not None and idx in used:
+            # Collision: take the next-nearest unused index.
+            ref = _COLOR_RGB.get(color.lower())
+            if ref is not None:
+                ranked = sorted(
+                    ((i, rgb) for i, rgb in
+                     ((j, _palette_entry_rgb(e))
+                      for j, e in enumerate(palette)) if rgb is not None),
+                    key=lambda ir: sum((a - b) ** 2
+                                       for a, b in zip(ir[1], ref)))
+                idx = next((i for i, _ in ranked if i not in used), None)
+            else:
+                idx = None
         if idx is None:
             print(f"  WARNING: no palette entry for color '{color}' — "
                   f"tracks for that color will be left uncolored.")
         else:
             mapping[color] = idx
+            used.add(idx)
             print(f"  color '{color}' -> palette index {idx} "
                   f"('{palette[idx]}')")
-    return mapping
+    return mapping, palette
 
 
 def execute(results: list[MatchResult], cfg: PrepConfig,
@@ -828,7 +905,7 @@ def execute(results: list[MatchResult], cfg: PrepConfig,
         for r, p in units:
             r.import_path = p
 
-        _execute_import(units, cfg, report_path, report)
+        _execute_import(units, cfg, report_path, report, results)
     finally:
         if tmpdir is not None:
             tmpdir.cleanup()
@@ -836,7 +913,8 @@ def execute(results: list[MatchResult], cfg: PrepConfig,
 
 def _execute_import(units: list[tuple[MatchResult, Path]],
                     cfg: PrepConfig, report_path: Path,
-                    report: list[str]) -> None:
+                    report: list[str],
+                    results: list[MatchResult]) -> None:
     """The Pro Tools half: import (ConvertAudio), color, verify."""
     import ptsl
     import ptsl.PTSL_pb2 as pt
@@ -932,7 +1010,7 @@ def _execute_import(units: list[tuple[MatchResult, Path]],
 
         # --- Colors ---
         _, CId_SetTrackColor, _ = _ptsl_ops()
-        palette = resolve_palette(engine, cfg)
+        palette, palette_hex = resolve_palette(engine, cfg)
         color_results: dict[str, str] = {}
         for track_id, r in planned.items():
             if r.color not in palette:
@@ -959,17 +1037,22 @@ def _execute_import(units: list[tuple[MatchResult, Path]],
                 report.append(f"FAIL: {r.track_name} — track vanished "
                               f"after import.")
                 continue
-            # Color check: Track.color is a string; its exact format
-            # (name vs hex) is unconfirmed — compare case-insensitively
-            # and report honestly when formats differ.
+            # Color check: Track.color is a hex string (same '#AARRGGBB'
+            # format as the palette), so compare it against the hex of
+            # the palette index that was set — comparing hex against the
+            # color *name* always mismatched, even when the color was
+            # set correctly.
             expected = r.color or ""
+            expected_hex = (palette_hex[palette[expected]]
+                            if expected in palette else "")
             actual = (t.color or "").strip()
             if not actual:
                 color_verdict = "color NOT VERIFIABLE (Pro Tools returned no color string)"
-            elif actual.lower() == expected.lower():
+            elif expected_hex and actual.lower() == expected_hex.lower():
                 color_verdict = f"color OK ({actual})"
             else:
-                color_verdict = (f"color MISMATCH: expected '{expected}', "
+                color_verdict = (f"color MISMATCH: expected '{expected}' "
+                                 f"({expected_hex}), "
                                  f"session shows '{actual}'")
             folder_verdict = (
                 "folder: PENDING MANUAL STEP — PTSL cannot move tracks "
