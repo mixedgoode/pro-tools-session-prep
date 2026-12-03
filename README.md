@@ -256,7 +256,7 @@ joins no group. **Sends are left alone** (Dec 2, per Josh).
 | Import audio as new tracks | ✅ `Engine.import_audio()` → `CId_Import`, `import_type=IType_Audio` (confirmed by py-ptsl's own test). Called with **`ConvertAudio`, new track, session start** — this is Pro Tools' actual Import Audio with **Copy + convert to the session sample rate/format**, not Add/link. Evidence: the SoundFlow forum (same PTSL Import command) reports `AddAudio` links the file and plays at the wrong speed when the sample rate differs, while `ConvertAudio`/`Default` fixes the sample rate via Pro Tools' "Processing Audio" conversion; the PT Reference Guide says files at a different sample rate must be converted or they play back at the wrong speed/pitch. `AddAudio` is never used here. Verify live with `probe_capabilities.py --import-test`. |
 | Read track list, folder, color | ✅ `Engine.track_list()` → `Track.parent_folder_name`, `.parent_folder_id`, `.color`. |
 | Set track color | ✅ `CId_SetTrackColor` exists in the protocol (`{track_ids, track_names, color_index}`); `CId_GetColorPalette` lists the palette. Not wrapped by py-ptsl's Engine — this script defines the op classes itself. |
-| Set track output | ⚠️ Command exists (`CId_SetTrackMainOutputAssignments`) but there is **no PTSL command to list existing signal paths**, so bus-path ids cannot be resolved from the API. Not called. **CORRECTED Dec 2, 2026:** an earlier version of this doc claimed output follows the folder once a track is dragged in. Josh reported live that it does **not** — the stem folders may be Basic folders, not Routing folders (type never verified). The report now lists the output bus per track, and this command is worth revisiting (see TODO #3). |
+| Set track output | ⚠️ Command exists (`CId_SetTrackMainOutputAssignments`) but there is **no PTSL command to list existing signal paths**, so bus-path ids cannot be resolved from the API. **CORRECTED Dec 2, 2026:** an earlier version of this doc claimed output follows the folder once a track is dragged in. Josh reported live that it does **not** — and the probe has since verified the stem folders ARE RoutingFolders, so drag ≠ auto-route stands on its own. The report now lists the output bus per track. **Update Dec 2, 2026:** bus-path ids can be recovered from the template `.ptx` instead (`path_ids.json`, 22 of 38 buses; DRUMS BUS cross-validated) — the probe tests the extracted id first (see TODO #3). |
 | Move a track into a routing folder | ❌ **No such command in the full 138-command PTSL enum.** Manual step (drag in Edit window), listed per-track in the report. The probe tests whether creating a track after a folder member lands it inside (unverified). |
 | Assign a track to a mix group | ❌ **No mix-group command in PTSL** (only clip groups). Manual step, listed per-track in the report. |
 | Read back a track's output | ❌ `Track` has no output field; `GetTrackControlInfo` covers only volume/pan/mute/plugin params. |
@@ -275,10 +275,20 @@ joins no group. **Sends are left alone** (Dec 2, per Josh).
    a dialog (e.g. sample-rate mismatch), py-ptsl sets no gRPC
    deadline and the call can hang — run with
    `timeout 300 python3 prep_session.py ...` or watch for dialogs.
-3. **Signal-path ids**: if the insertion-point trick fails and folder
-   moves stay manual, check whether `SetTrackMainOutputAssignments`
-   can be fed usable ids at all (no list command exists — may need
-   the folder track's id or the bus name; unconfirmed).
+3. **Signal-path ids**: Dec 2, 2026 — bus NAME rejected ("Signal
+   path with ID 'DRUMS BUS' was not found") and the bus track's own
+   id rejected too. But the ids ARE recoverable from the template
+   `.ptx`: `path_ids.json` (22 of 38 buses so far) holds GUIDs
+   extracted from the file's I/O Setup section, cross-validated for
+   DRUMS BUS by a second, independent record in the same file
+   (`{00000000-2a000000-7d5ee2db-e448dd62}`). The probe tries that id
+   first for `--output-test`. If it works live, wire the map into
+   `_execute_import` (set each stem's output to its folder's bus by
+   id) and extract the remaining 16 buses (LD VOX BUS, SENT EFX,
+   EFX BUS, PIANOS, SYNTHS 1/2, TRANSITIONS, VOX CHOPS, DUBS,
+   HARMS, ADLIBS, BGV 1–3, SENT VFX, MIX BUS — no I/O-region record
+   found for them yet). NOTE: ids come from the template file, so a
+   session built from a *different* template would need its own map.
 4. **Folder-move / group fallback**: if manual dragging gets old, the
    fallback is free UI automation (Hammerspoon + Accessibility) to
    drag tracks into folders and set group membership. Not written yet
@@ -289,7 +299,11 @@ joins no group. **Sends are left alone** (Dec 2, per Josh).
    verification step now compares the read-back hex against the hex
    of the palette index that was set, not the color name (comparing
    hex to a name always mismatched). The default new-track color is
-   `'#ff13355f'` (dark slate blue).
+   `'#ff13355f'` (dark slate blue). **Color index is 1-based** (probe
+   calibration Dec 2: sending 7 read back as palette[6], sending 8
+   read back as palette[7]; 0 is rejected — "color_index should be
+   either -1, -2 or be in the range [1;69]") — the script now sends
+   `idx + 1`.
 6. **Keyword map**: add real filename examples from the next project
    if the Taco Miel keywords misfire anywhere.
 
