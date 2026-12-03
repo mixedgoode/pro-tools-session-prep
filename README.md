@@ -164,7 +164,7 @@ imported as a track named after the file.
 | `prep_session.py` | The script. Preview → confirm → import → verify. |
 | `prep_gui.py` | The same flow in a window (tkinter, no new dependencies). See "GUI" below. |
 | `setup.py` + `build_app.sh` | One-time packaging: builds the double-clickable `ProToolsSessionPrep.app` (Mac only). |
-| `config.yaml` | The only configuration: filename cleanup + L/R pair mode (`stereo` / `two-mono`) + level-warning thresholds + the Pro Tools auto-launch timeout. No folder map anymore. |
+| `config.yaml` | The only configuration: filename cleanup + L/R pair mode (`stereo` / `two-mono`) + level-warning thresholds + the Pro Tools auto-launch timeout + probe parallelism (`probe.workers` / `probe.ffmpeg_threads` / `probe.direct_gate_db`). No folder map anymore. |
 | `probe_capabilities.py` | Live capability probe (throwaway track). Run first. |
 | `README.md` | This file. |
 
@@ -358,6 +358,13 @@ per channel:
   0.998), with the offset and a suggested pan in the preview (the pan
   is reported, not applied — no PTSL pan op). Full-file measurement,
   no decode cap, so a mono intro followed by real stereo stays stereo.
+  The second run only fires when it can change the decision: files the
+  identical test already caught skip it entirely (the direct
+  measurement is never consulted for them), and the identity residual
+  must read below `probe.direct_gate_db` (−50 dB default — true
+  dual-mono identity readings cluster at the ~−70 dB print floor:
+  measured −inf, −66.7, −69 dB, so −50 keeps ~17 dB of margin, while
+  genuine stereo can read ~−30 dB by the identities).
 - A pair side with different content on both channels is **flagged** as a
   problem and never combined — the preview asks whether to skip the pair
   or import both files as-is.
@@ -367,6 +374,23 @@ from each side, `amerge` into stereo, 24-bit PCM at the L file's sample
 rate) and the result is verified to be 2 channels before import. Mono
 extracts are verified to be 1 channel. If ffmpeg fails, the run stops —
 it never silently imports the two files as separate tracks instead.
+
+## Preview speed vs CPU load
+
+The preview probes files in parallel (`probe.workers`, default 4) and
+every ffmpeg run in the probe path gets `-threads 1`
+(`probe.ffmpeg_threads`). Dec 3, 2026 the preview was maxing out the
+Mac's CPU: 8 parallel probes, each an ffmpeg run that could itself
+multithread, plus a second decode per file for the dual-mono residual
+check — 8 workers pegged every core and starved Pro Tools. 4 workers
+leaves headroom for Pro Tools' real-time audio engine; raise `workers`
+only when Pro Tools is closed. The astats work itself is effectively
+single-threaded (identical times with and without `-threads 1`), so
+the thread cap costs nothing. Note the preview still runs on the GUI's
+main thread: the window is unresponsive while it probes — a big folder
+takes seconds, not minutes, but it does freeze until the preview
+lands (moving it to a background thread is a known follow-up, not
+done yet).
 
 ## Sample-rate conversion — how it actually works
 
