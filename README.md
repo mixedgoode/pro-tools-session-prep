@@ -7,11 +7,10 @@ the stems as new tracks (Copy, session sample rate) and prints a
 verification report naming any mismatch.
 
 **Status: APPLY tested live Dec 3, 2026 (~2:00pm PT)** — the import path
-works against Pro Tools 2026.11.1. The seven features added Dec 3
-(~2:05pm PT, below) are verified headless only — Pro Tools is not
-installed on the machine this was written on, so Josh live-tests them
-after pulling. Run `probe_capabilities.py` first with the template open
-(see below).
+works against Pro Tools 2026.11.1. The features added Dec 3 (below)
+are verified headless only — Pro Tools is not installed on the
+machine this was written on, so Josh live-tests them after pulling.
+Run `probe_capabilities.py` first with the template open (see below).
 
 ## What the app does — and what it does NOT do
 
@@ -35,7 +34,7 @@ The app's core job is four things:
 4. **Sample-rate conversion** to the session rate (Pro Tools does it on
    import — see below).
 
-Plus seven features added Dec 3, 2026 (all optional, none change the
+Plus the extra features added Dec 3, 2026 (all optional, none change the
 core job):
 
 5. **Zip input** — pick a `.zip` of stems and it is extracted (stdlib
@@ -70,11 +69,25 @@ core job):
 12. **Template dropdown** — the app reads the Pro Tools session
     templates in `~/Documents/Pro Tools/Session Templates` and
     offers them as a dropdown, so the template name and group
-    never have to be typed from memory. Picking one fills both
-    fields; typing a custom name still works (factory templates
-    live in the Pro Tools app bundle, not in that folder, so they
-    are not listed). "Refresh" re-scans the folder. The CLI has
+    never have to be typed from memory. Picking one selects the
+    template (its group shows in the dropdown label and is
+    derived internally — there is no group field to fill);
+    typing a custom name still works (factory templates live in
+    the Pro Tools app bundle, not in that folder, so they are
+    not listed). "Refresh" re-scans the folder. The CLI has
     `--list-templates` for the same list.
+13. **Select after import** — after a successful import, exactly
+    the new tracks are left selected in Pro Tools (via
+    `select_tracks_by_name` with `SM_Replace`, the default), so
+    one Stream Deck press runs the SoundFlow script on the fresh
+    import. Best-effort: if the select step fails, the import
+    still counts as succeeded and the summary warns instead of
+    failing.
+14. **Folder picker opens in Downloads** — the "Select stems
+    folder" picker starts in `~/Downloads` (where stems usually
+    land), falling back to the home directory if Downloads does
+    not exist. The remembered last folder still prefills the
+    path field and auto-previews as before.
 
 It does NOT classify, route, color, or move tracks — the SoundFlow script
 (`Prep_Selected_Tracks__Classify_Move_Route_Color.js`) owns folder filing,
@@ -222,6 +235,10 @@ sets no gRPC deadline and the call can hang — run with
 
 ## After import — the SoundFlow script
 
+After a successful import the new tracks are left selected in Pro
+Tools (see feature 13 above) — one Stream Deck press runs the
+SoundFlow script on them.
+
 The SoundFlow script `Prep_Selected_Tracks__Classify_Move_Route_Color.js`
 (in the session-prep-automation goal files) runs on the imported tracks:
 
@@ -249,7 +266,9 @@ import (a failed chunk) get a `FAILED` line instead, and the report's
 `failed` list names them — the summary says how many imported and how
 many did not. The report also records the tracks' actual names in Pro
 Tools (it renames on collision, e.g. "KICK" -> "KICK 01"), which is
-what "Undo last import" deletes.
+what "Undo last import" deletes. The report's `selected_tracks` list
+names the tracks left selected after the import (and
+`selection_warning` records it if the select step failed).
 
 ## New session from template
 
@@ -269,10 +288,15 @@ before importing — one engine connection for the whole run:
   `--list-templates`.
 - **Template group** — the folder the template sits in under Session
   Templates in Pro Tools (Dashboard > Session Templates). Blank means
-  a top-level template. Picking a template from the dropdown fills
-  the group in for you. If Pro Tools cannot find the template, the run
-  stops before importing anything and tells you to check the name and
-  group.
+  a top-level template. There is no group field in the GUI (removed
+  Dec 3, 2026): the group is derived from the dropdown pick — each
+  entry shows its group in the label ("Name  (Group)") — or looked
+  up from the scanned list for a typed name, with the remembered
+  group kept silently in the settings file as a fallback. The API
+  call still needs the group, so it is passed along — just never
+  typed. If Pro Tools cannot find the template, the run stops before
+  importing anything and tells you to check the template (pick it
+  from the dropdown, or check Dashboard > Session Templates).
 - **Save in** — where the new `.ptx` goes (remembered).
 
 The template defines the new session's sample rate, format, and I/O —
@@ -306,10 +330,11 @@ It only needs the template's NAME to create a session from it, so:
 - Josh can rename or restructure his template freely — he just
   updates the remembered template name (the Template field in the
   GUI, or `--template` on the CLI) if he renames it.
-- Anyone else can use the app with their own template: type their
-  template's name (and group, if it sits in one) in the GUI's
-  Template fields, or pass `--template "Their Template"
-  --template-group "Group"`. No code changes, no config file edits.
+- Anyone else can use the app with their own template: pick it in
+  the GUI's Template dropdown (the group is derived from the pick),
+  type its name, or pass `--template "Their Template"
+  --template-group "Group"` on the CLI. No code changes, no config
+  file edits.
 - The SoundFlow script is the only part that knows Josh's template
   layout (folders, buses, colors) — that stays separate, in the
   SoundFlow scripts, not in this app.
@@ -327,8 +352,10 @@ It only needs the template's NAME to create a session from it, so:
 }
 ```
 
-The GUI prefills these on launch (and auto-previews the last stems
-folder if it still exists). The CLI only uses them with `--last` or
+The GUI prefills the template name (and the last stems folder,
+auto-previewing it if it still exists) on launch; the group is
+derived from the template pick and kept silently in the file, never
+shown as a field. The CLI only uses them with `--last` or
 `--new-session` — it never silently defaults to the remembered
 folder.
 
