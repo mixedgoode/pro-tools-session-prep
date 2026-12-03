@@ -188,6 +188,10 @@ class ImportItem:
     def __init__(self, path: Path):
         self.path = path
         self.parent_dir = path.parent.name
+        # Path relative to the scanned stems folder ("" until scan
+        # sets it) — shown in the preview so files from subfolders
+        # are distinguishable.
+        self.rel_path: str = ""
         self.stem = path.stem
         self.track_name = ""          # filled by caller
         self.norm = normalize(self.stem)
@@ -236,12 +240,16 @@ def detect_pairs(items: list[ImportItem]) -> None:
         toks = tokens(r.norm)
         if toks and toks[-1] in ("l", "r"):
             base = " ".join(toks[:-1])
-            by_base.setdefault((r.parent_dir, base), []).append(r)
-    for (parent_dir, base), group in by_base.items():
+            # Same folder means the same parent PATH, not just the
+            # same folder name — two subfolders can share a name.
+            by_base.setdefault((str(r.path.parent), base), []).append(r)
+    for (parent_path, base), group in by_base.items():
         sides = {tokens(r.norm)[-1]: r for r in group}
         if "l" in sides and "r" in sides:
-            sides["l"].pair_with = sides["r"].path.name
-            sides["r"].pair_with = sides["l"].path.name
+            # pair_with is the partner's full path — basenames alone
+            # are not unique once subfolders are scanned.
+            sides["l"].pair_with = str(sides["r"].path)
+            sides["r"].pair_with = str(sides["l"].path)
             sides["l"].pair_side = "l"
             sides["r"].pair_side = "r"
             sides["l"].pair_base = base
@@ -479,7 +487,7 @@ def decide_pairs(items: list[ImportItem], pair_mode: str) -> None:
     for r in items:
         if not r.pair_with or id(r) in seen:
             continue
-        partner = next((x for x in items if x.path.name == r.pair_with),
+        partner = next((x for x in items if str(x.path) == r.pair_with),
                        None)
         if partner is None:
             continue
@@ -520,7 +528,7 @@ def decide_pairs(items: list[ImportItem], pair_mode: str) -> None:
         base = re.sub(r"\s+[LRlr]$", "", l_side.track_name)
         for s in (l_side, r_side):
             s.action = f"L/R pair -> 1 stereo '{base}'"
-            s.reason = (f"pair with {s.pair_with} — "
+            s.reason = (f"pair with {Path(s.pair_with).name} — "
                         f"{'left' if s.side_channel == 0 else 'right'} "
                         f"channel of each file -> one stereo track")
 
@@ -539,6 +547,7 @@ def analyze_items(items: list[ImportItem], cfg: PrepConfig,
             r.action = "import as-is (ffmpeg missing)"
             r.reason = "ffmpeg missing — channels not checked"
         detect_pairs(items)
+        flag_duplicate_names(items)
         return
     for r in items:
         probe = probe_audio(r.path, ffmpeg_cmd)
@@ -556,8 +565,9 @@ def analyze_items(items: list[ImportItem], cfg: PrepConfig,
     if cfg.pair_mode == "two-mono":
         for r in items:
             if r.pair_with and r.status == "ok":
-                r.reason += (f" (pair with {r.pair_with}, kept "
-                             f"separate per config two-mono)")
+                r.reason += (f" (pair with {Path(r.pair_with).name}, "
+                             f"kept separate per config two-mono)")
+    flag_duplicate_names(items)
 
 
 # ---------------------------------------------------------------------------
@@ -654,24 +664,59 @@ def extract_mono_channel(in_path: Path, out_path: Path, channel: int,
 # ---------------------------------------------------------------------------
 
 def scan_stems(stems_dir: Path, cfg: PrepConfig) -> list[ImportItem]:
-    """All audio files directly inside the stems dir. Files in
-    subfolders are NOT imported (the prep app has no folder
-    classification — SoundFlow files tracks after import)."""
+    """All audio files in the stems dir, including subfolders.
+
+    Recurses the whole tree: deliveries keep stems in subfolders
+    (TM drums / TM vocals / ...) with only the demo mix at the top
+    level, so top-level-only scanning missed everything but the
+    demo. Hidden files and folders (any path part starting with
+    '.') are skipped. Files are sorted by relative path so the
+    preview order is stable.
+
+    Name collisions (same cleaned track name in different folders)
+    are flagged later, in flag_duplicate_names, after the audio
+    decisions — so the flag is never overwritten by them."""
     if not stems_dir.is_dir():
         raise FileNotFoundError(f"stems folder not found: {stems_dir}")
     stems = sorted(
-        (p for p in stems_dir.iterdir()
-         if p.is_file() and p.suffix.lower() in AUDIO_EXTS),
-        key=lambda p: p.name.lower())
+        (p for p in stems_dir.rglob("*")
+         if p.is_file() and p.suffix.lower() in AUDIO_EXTS
+         and not any(part.startswith(".") for part in
+                     p.relative_to(stems_dir).parts)),
+        key=lambda p: str(p.relative_to(stems_dir)).lower())
     if not stems:
         raise FileNotFoundError(
-            f"No audio files found in {stems_dir}")
+            f"No audio files found in {stems_dir} (including subfolders)")
     items: list[ImportItem] = []
     for p in stems:
         item = ImportItem(p)
+        item.rel_path = str(p.relative_to(stems_dir))
         item.track_name = clean_track_name(p.stem, cfg)
         items.append(item)
     return items
+
+
+def flag_duplicate_names(items: list[ImportItem]) -> None:
+    """Flag files whose cleaned track names collide (same name in
+    different folders). They would produce two same-named Pro Tools
+    tracks, so both are problems for Josh to resolve (skip one /
+    import as-is) instead of silently importing a name collision.
+    Runs last, after the audio decisions, so nothing overwrites
+    the flag."""
+    by_track: dict[str, list[ImportItem]] = {}
+    for r in items:
+        by_track.setdefault(r.track_name.lower(), []).append(r)
+    for group in by_track.values():
+        if len(group) < 2:
+            continue
+        for r in group:
+            others = ", ".join(sorted(
+                x.rel_path or x.path.name for x in group if x is not r))
+            r.status = "problem"
+            r.problem = (f"same track name as {others} — rename one "
+                         f"so both can be imported")
+            r.action = "import as-is?"
+            r.reason = r.problem
 
 
 def print_plan(items: list[ImportItem], cfg: PrepConfig) -> None:
@@ -686,7 +731,7 @@ def print_plan(items: list[ImportItem], cfg: PrepConfig) -> None:
     for r in items:
         sr = f"{r.sample_rate // 1000}k" if r.sample_rate else "-"
         ch = (f"{r.channels}ch" if r.channels is not None else "?ch")
-        print(f"  {r.path.name:<42} "
+        print(f"  {(r.rel_path or r.path.name):<42} "
               f"{r.track_name[:26]:<26} {ch:<4} {sr:<4} "
               f"{r.action:<36}")
         if r.reason and r.status == "problem":
@@ -713,7 +758,7 @@ def resolve_problems(items: list[ImportItem]) -> bool:
         return True
     print(f"\n{len(problems)} problem file(s):")
     for r in problems:
-        print(f"  {r.path.name}: {r.problem}")
+        print(f"  {r.rel_path or r.path.name}: {r.problem}")
         while True:
             try:
                 choice = input("    [s]kip / [a]s-is (import file "
@@ -738,7 +783,7 @@ def resolve_problems(items: list[ImportItem]) -> bool:
                 if r.pair_with:
                     partner = next(
                         (x for x in items
-                         if x.path.name == r.pair_with), None)
+                         if str(x.path) == r.pair_with), None)
                     for s in (r, partner):
                         if s is not None:
                             s.pair_with = None
@@ -896,7 +941,8 @@ def _execute_import(units: list[tuple[ImportItem, Path]],
                 "session": session_name,
                 "session_sample_rate": session_sr,
                 "imported": [
-                    {"file": r.path.name, "track": r.track_name,
+                    {"file": r.rel_path or r.path.name,
+                     "track": r.track_name,
                      "action": r.action,
                      "combined_from": r.combined_from}
                     for r, _ in units],
@@ -931,7 +977,7 @@ def execute(items: list[ImportItem], cfg: PrepConfig,
     try:
         for r in to_import:
             partner = (next((x for x in items
-                             if x.path.name == r.pair_with), None)
+                             if str(x.path) == r.pair_with), None)
                        if r.pair_with else None)
             pair_ok = (r.pair_with and cfg.pair_mode == "stereo"
                        and partner is not None
@@ -999,7 +1045,8 @@ def main(argv: list[str] | None = None) -> int:
         description="Import stems into the open Pro Tools session "
                     "(preview first, APPLY to execute).")
     parser.add_argument("stems_dir", help="Folder of stem files "
-                                          "(audio files at top level)")
+                                          "(audio files anywhere inside, "
+                                          "including subfolders)")
     parser.add_argument("--config", default=str(DEFAULT_CONFIG),
                         help="config.yaml path")
     parser.add_argument("--dry-run", action="store_true",
