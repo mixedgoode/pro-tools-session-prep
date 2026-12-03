@@ -52,6 +52,13 @@ Plus, added Dec 3, 2026 (all optional, none change the core job):
      has to be typed from memory. Manual entry still works for
      templates the scan cannot see (factory templates live in
      the Pro Tools app bundle, not in that folder).
+ 13. SELECT AFTER IMPORT — after a successful import, exactly
+     the new tracks are left selected in Pro Tools
+     (select_tracks_by_name with SM_Replace, the default), so
+     one Stream Deck press runs the SoundFlow script on the
+     fresh import. Best-effort: if the select step fails, the
+     import still counts as succeeded and the summary warns
+     instead of failing.
 
 It does NOT classify, route, color, or move tracks — the SoundFlow
 script owns folder filing, routing, and coloring now. It does NOT
@@ -1341,8 +1348,11 @@ def _import_into_engine(engine, units, cfg, report_path, progress=None,
     `progress` is an optional callback (phase, done, total, message)
     — phase is "import" here; the prepare phase is reported by
     execute(). `created_from` (new-session flow) is recorded in the
-    report when given. Returns (imported_units, failed_units)
-    where failed_units is a list of (item, error) pairs.
+    report when given. Returns (imported_units, failed_units,
+    selected_track_names) where failed_units is a list of (item,
+    error) pairs and selected_track_names is the list of new track
+    names left selected in Pro Tools (empty if the select step
+    failed or nothing imported).
     """
     import ptsl.PTSL_pb2 as pt
     session_name = engine.session_name()
@@ -1398,10 +1408,15 @@ def _import_into_engine(engine, units, cfg, report_path, progress=None,
     # Map the new tracks back by id, so the report (and undo) name
     # the tracks this run actually created, with Pro Tools' actual
     # names (it renames on collision, e.g. "KICK" -> "KICK 01").
+    # select_names holds those same tracks' actual names — only set
+    # when track_list worked, so the select step below never
+    # selects by a guessed name.
     imported_track_names: list[str] = []
+    select_names: list[str] = []
     try:
         after = engine.track_list()
         new_tracks = [t for t in after if t.id not in before_ids]
+        select_names = [t.name for t in new_tracks]
         exact = {normalize(t.name): t for t in new_tracks}
         for r, _ in imported_units:
             want = normalize(r.track_name)
@@ -1459,11 +1474,47 @@ def _import_into_engine(engine, units, cfg, report_path, progress=None,
     if failed_units:
         print(f"\n{len(failed_units)} file(s) did NOT import "
               f"(see FAILED lines above) — the rest imported fine.")
-    print("\nNext steps: run the SoundFlow script "
-          "'Prep_Selected_Tracks__Classify_Move_Route_Color.js' on "
-          "the imported tracks to file, route and color them; demo "
-          "/ rough tracks are moved onto the REF track by that "
-          "script. Mix groups stay manual.")
+    # Select exactly the new tracks in Pro Tools, so one Stream Deck
+    # press runs the SoundFlow script on the fresh import.
+    # select_tracks_by_name defaults to SM_Replace, which REPLACES
+    # the current selection (verified from the py-ptsl 602.0.1
+    # wheel: SelectionMode SM_Replace / SM_Add / SM_Subtract) —
+    # afterwards exactly these tracks are selected and nothing
+    # else, so no deselect-first step is needed. Best-effort: a
+    # failure here never fails the import (the import already
+    # succeeded) and is reported as a warning.
+    selected_track_names: list[str] = []
+    selection_warning: str | None = None
+    if select_names:
+        try:
+            engine.select_tracks_by_name(select_names,
+                                         mode=pt.SM_Replace)
+            selected_track_names = list(select_names)
+        except Exception as exc:
+            selection_warning = _cmd_err(exc)
+    if selected_track_names:
+        print(f"\n{len(selected_track_names)} new track(s) selected "
+              f"in Pro Tools — ready for the SoundFlow script.")
+    elif imported_track_names:
+        print("\nWARNING: could not select the new tracks in Pro "
+              "Tools"
+              + (f" ({selection_warning})" if selection_warning
+                 else " (the new tracks could not be identified)")
+              + " — the import still succeeded; select them by "
+                "hand before running the SoundFlow script.")
+    if selected_track_names:
+        print("\nNext steps: the new tracks are selected in Pro "
+              "Tools — run the SoundFlow script "
+              "'Prep_Selected_Tracks__Classify_Move_Route_Color.js' "
+              "on the selection to file, route and color them; demo "
+              "/ rough tracks are moved onto the REF track by that "
+              "script. Mix groups stay manual.")
+    else:
+        print("\nNext steps: run the SoundFlow script "
+              "'Prep_Selected_Tracks__Classify_Move_Route_Color.js' "
+              "on the imported tracks to file, route and color "
+              "them; demo / rough tracks are moved onto the REF "
+              "track by that script. Mix groups stay manual.")
     if report_path is not None:
         try:
             report = {
@@ -1479,8 +1530,11 @@ def _import_into_engine(engine, units, cfg, report_path, progress=None,
                 "failed": [
                     {"track": r.track_name, "error": msg}
                     for r, msg in failed_units],
+                "selected_tracks": selected_track_names,
                 "src_verification": lines,
             }
+            if selection_warning is not None:
+                report["selection_warning"] = selection_warning
             if created_from is not None:
                 report["created_from_template"] = created_from
             with open(report_path, "w", encoding="utf-8") as fh:
@@ -1488,7 +1542,7 @@ def _import_into_engine(engine, units, cfg, report_path, progress=None,
             print(f"\nReport saved to {report_path}")
         except Exception as exc:
             print(f"Could not write report: {exc}")
-    return imported_units, failed_units
+    return imported_units, failed_units, selected_track_names
 
 
 def _execute_import(units: list[tuple[ImportItem, Path]],
@@ -1498,9 +1552,9 @@ def _execute_import(units: list[tuple[ImportItem, Path]],
     """Import the prepared files into the open Pro Tools session.
 
     Opens one engine connection and imports into whatever session
-    is open. Returns (imported_units, failed_units) — see
-    _import_into_engine. A connection failure still exits (nothing
-    could be imported at all)."""
+    is open. Returns (imported_units, failed_units,
+    selected_track_names) — see _import_into_engine. A connection
+    failure still exits (nothing could be imported at all)."""
     try:
         open_engine, _pt = _import_ptsl()
     except RuntimeError as exc:
@@ -1545,9 +1599,9 @@ def _execute_import_new_session(
     — the builder's defaults are left alone and the resulting rate
     is verified afterwards by the SRC check in _import_into_engine.
 
-    Returns (imported_units, failed_units). Exits (nothing
-    imported) when the template is not found or the new session
-    does not become the open session."""
+    Returns (imported_units, failed_units, selected_track_names).
+    Exits (nothing imported) when the template is not found or the
+    new session does not become the open session."""
     try:
         open_engine, _pt = _import_ptsl()
     except RuntimeError as exc:
@@ -1578,11 +1632,11 @@ def _execute_import_new_session(
             except Exception as exc:
                 print(f"ERROR: could not create a session from "
                       f"template '{template_name}': {_cmd_err(exc)}")
-                print("Check the template name and group in Pro "
-                      "Tools: Dashboard > Session Templates — the "
-                      "group is the folder the template sits in "
-                      "under Session Templates (leave it blank for "
-                      "a top-level template). Nothing was imported.")
+                print("Check the template in Pro Tools: Dashboard > "
+                      "Session Templates — pick it from the app's "
+                      "template dropdown (the group comes from the "
+                      "folder it sits in under Session Templates). "
+                      "Nothing was imported.")
                 sys.exit(1)
             # The new session should now be the open session — prove
             # it before importing anything into it.
@@ -1631,7 +1685,9 @@ def execute(items: list[ImportItem], cfg: PrepConfig,
     created from the template first and the stems import into it.
 
     Returns {"imported": [ImportItem], "failed": [(ImportItem,
-    str)], "report_path": Path | None}."""
+    str)], "selected": [str], "report_path": Path | None} —
+    "selected" is the list of new track names left selected in
+    Pro Tools (empty if the select step failed)."""
     units: list[tuple[ImportItem, Path]] = []
     to_import = [r for r in items if r.status == "ok"]
     needs_ffmpeg = any(
@@ -1709,14 +1765,14 @@ def execute(items: list[ImportItem], cfg: PrepConfig,
         stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
         report_path = SCRIPT_DIR / f"prep-report-{stamp}.txt"
         if new_session is not None:
-            imported, failed = _execute_import_new_session(
+            imported, failed, selected = _execute_import_new_session(
                 units, cfg, to_import, report_path, new_session,
                 progress)
         else:
-            imported, failed = _execute_import(
+            imported, failed, selected = _execute_import(
                 units, cfg, to_import, report_path, progress)
         return {"imported": imported, "failed": failed,
-                "report_path": report_path}
+                "selected": selected, "report_path": report_path}
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 
