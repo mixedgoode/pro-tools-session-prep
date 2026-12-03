@@ -6,3 +6,6 @@ __pycache__/
 *.pyc
 prep-report-*.txt
 .DS_Store
+
+# local-only, never commit
+goode_bridge.lua
