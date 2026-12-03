@@ -88,6 +88,19 @@ core job):
     land), falling back to the home directory if Downloads does
     not exist. The remembered last folder still prefills the
     path field and auto-previews as before.
+15. **Auto-launch Pro Tools (new-session flow only)** — if Pro
+    Tools is closed when a new session is requested, the app
+    opens it (macOS `open -a "Pro Tools"`) and waits up to
+    `protools.launch_timeout_seconds` (180s default, in
+    `config.yaml`) for the scripting endpoint to answer, then
+    runs the whole session setup itself — create from template,
+    import, verify, select. The wait shows in the progress bar
+    ("Opening Pro Tools…") and the CLI prints it. If Pro Tools
+    cannot be launched, or never becomes ready in time, the run
+    stops with a clear message and nothing is imported. Plain
+    import into an open session never launches Pro Tools — it
+    still fails fast with "could not connect" when Pro Tools is
+    closed.
 
 It does NOT classify, route, color, or move tracks — the SoundFlow script
 (`Prep_Selected_Tracks__Classify_Move_Route_Color.js`) owns folder filing,
@@ -104,7 +117,7 @@ imported as a track named after the file.
 | `prep_session.py` | The script. Preview → confirm → import → verify. |
 | `prep_gui.py` | The same flow in a window (tkinter, no new dependencies). See "GUI" below. |
 | `setup.py` + `build_app.sh` | One-time packaging: builds the double-clickable `ProToolsSessionPrep.app` (Mac only). |
-| `config.yaml` | The only configuration: filename cleanup + L/R pair mode (`stereo` / `two-mono`) + level-warning thresholds. No folder map anymore. |
+| `config.yaml` | The only configuration: filename cleanup + L/R pair mode (`stereo` / `two-mono`) + level-warning thresholds + the Pro Tools auto-launch timeout. No folder map anymore. |
 | `probe_capabilities.py` | Live capability probe (throwaway track). Run first. |
 | `README.md` | This file. |
 
@@ -306,6 +319,25 @@ session rate, so a template at a different rate than the stems still
 shows up as `SRC OK (44k -> 48k)` per track. The first time the app
 connects, Pro Tools asks you to authorize it — allow
 'GoodePrep / prep_session.py'.
+
+**Pro Tools closed?** The new-session flow opens it for you: if the
+app cannot reach Pro Tools when a new session is requested, it
+launches Pro Tools (`open -a "Pro Tools"`) and waits up to
+`protools.launch_timeout_seconds` (180s default, `config.yaml`) for
+the scripting endpoint to answer, then creates the session and
+imports — the whole setup, no manual steps. A cold launch with
+plugins can take a couple of minutes; the progress bar shows
+"Opening Pro Tools…" while it waits. If Pro Tools cannot be
+launched (not installed) or never becomes ready in time, the run
+stops with a clear message and nothing is imported. Plain import
+into an open session does not launch Pro Tools — it still fails
+fast with "could not connect" when Pro Tools is closed.
+
+One thing the app cannot do: if a session is already open with
+unsaved changes, Pro Tools may prompt about saving it when the new
+session is created — the app cannot dismiss dialogs, so answer that
+prompt by hand (or save/close the old session first) and the run
+continues.
 
 ## Undo last import
 
