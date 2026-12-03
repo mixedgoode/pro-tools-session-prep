@@ -1016,18 +1016,48 @@ def _execute_import(units: list[tuple[MatchResult, Path]],
         # --- Colors ---
         _, CId_SetTrackColor, _ = _ptsl_ops()
         palette, palette_hex = resolve_palette(engine, cfg)
+        # Prefer each stem folder's OWN track color, read live from
+        # the session: the template's folders carry their canonical
+        # colors, which beat the config color names — those names were
+        # eyeballed from screenshots and don't match the actual
+        # swatches (Dec 2 probe: drum folders are palette idx 30,
+        # dark red, not the bright red idx 7 the name "red" maps to;
+        # KEYS BUS is idx 1, not a purple). Fall back to the
+        # name mapping when a folder track is missing or its color
+        # isn't in the palette.
+        folder_colors: dict[str, int] = {}
+        for t in after:
+            if t.name in cfg.folders and t.color:
+                for i, entry in enumerate(palette_hex):
+                    if entry.lower() == t.color.strip().lower():
+                        folder_colors[t.name] = i
+                        break
+        for name in sorted(folder_colors):
+            print(f"  folder '{name}' track color -> palette index "
+                  f"{folder_colors[name]} "
+                  f"('{palette_hex[folder_colors[name]]}')")
         color_results: dict[str, str] = {}
+        color_index_used: dict[str, int] = {}
         for track_id, r in planned.items():
-            if r.color not in palette:
+            idx = folder_colors.get(r.folder or "")
+            source = "folder track"
+            if idx is None:
+                idx = palette.get(r.color or "")
+                source = f"name '{r.color}'"
+            if idx is None:
                 color_results[track_id] = (
                     f"NOT COLORED (no palette index for '{r.color}')")
                 continue
             op = CId_SetTrackColor(track_ids=[track_id],
-                                   color_index=palette[r.color])
+                                   color_index=idx)
             engine.client.run(op)
             done = getattr(op.response, "success_count", 0)
             color_results[track_id] = (
                 "color set" if done else "COLOR SET FAILED (success_count 0)")
+            if done:
+                color_index_used[track_id] = idx
+                print(f"  color '{r.track_name}' -> index {idx} "
+                      f"({source})")
 
         # --- Verification (read back from Pro Tools) ---
         print("\n--- VERIFICATION (read back from session) ---")
@@ -1044,16 +1074,20 @@ def _execute_import(units: list[tuple[MatchResult, Path]],
                 continue
             # Color check: Track.color is a hex string (same '#AARRGGBB'
             # format as the palette), so compare it against the hex of
-            # the palette index that was set — comparing hex against the
-            # color *name* always mismatched, even when the color was
-            # set correctly.
+            # the palette index that was actually set for this track
+            # (folder-track color preferred, name mapping as fallback).
             expected = r.color or ""
-            expected_hex = (palette_hex[palette[expected]]
-                            if expected in palette else "")
+            used_idx = color_index_used.get(track_id)
+            expected_hex = (palette_hex[used_idx]
+                            if used_idx is not None else "")
             actual = (t.color or "").strip()
-            if not actual:
+            if used_idx is None:
+                color_verdict = (
+                    "color NOT COLORED "
+                    f"({color_results.get(track_id, 'no palette index')})")
+            elif not actual:
                 color_verdict = "color NOT VERIFIABLE (Pro Tools returned no color string)"
-            elif expected_hex and actual.lower() == expected_hex.lower():
+            elif actual.lower() == expected_hex.lower():
                 color_verdict = f"color OK ({actual})"
             else:
                 color_verdict = (f"color MISMATCH: expected '{expected}' "
