@@ -112,6 +112,10 @@ def main() -> int:
     ap.add_argument("--only-outputs", action="store_true")
     ap.add_argument("--diagnose", action="store_true",
                     help="dump the Pro Tools AX tree; do nothing else")
+    ap.add_argument("--probe-click", action="store_true",
+                    help="right-click the first audio track and list the "
+                    "app's direct children (fast menu probe); do nothing "
+                    "else")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
@@ -124,6 +128,12 @@ def main() -> int:
         rc, out, err = hs_call(args.lua, "print(goode.diagnose())")
         print(out or err)
         print("\n--- paste the dump above back to Muse ---")
+        return 0
+
+    if args.probe_click:
+        rc, out, err = hs_call(args.lua, "print(goode.diagClick())")
+        print(out or err)
+        print("\n--- paste the probe above back to Muse ---")
         return 0
 
     if args.plan is None:
