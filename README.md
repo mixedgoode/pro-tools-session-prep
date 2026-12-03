@@ -256,10 +256,10 @@ joins no group. **Sends are left alone** (Dec 2, per Josh).
 | Import audio as new tracks | ✅ `Engine.import_audio()` → `CId_Import`, `import_type=IType_Audio` (confirmed by py-ptsl's own test). Called with **`ConvertAudio`, new track, session start** — this is Pro Tools' actual Import Audio with **Copy + convert to the session sample rate/format**, not Add/link. Evidence: the SoundFlow forum (same PTSL Import command) reports `AddAudio` links the file and plays at the wrong speed when the sample rate differs, while `ConvertAudio`/`Default` fixes the sample rate via Pro Tools' "Processing Audio" conversion; the PT Reference Guide says files at a different sample rate must be converted or they play back at the wrong speed/pitch. `AddAudio` is never used here. Verify live with `probe_capabilities.py --import-test`. |
 | Read track list, folder, color | ✅ `Engine.track_list()` → `Track.parent_folder_name`, `.parent_folder_id`, `.color`. |
 | Set track color | ✅ `CId_SetTrackColor` exists in the protocol (`{track_ids, track_names, color_index}`); `CId_GetColorPalette` lists the palette. Not wrapped by py-ptsl's Engine — this script defines the op classes itself. |
-| Set track output | ⚠️ Command exists (`CId_SetTrackMainOutputAssignments`) but there is **no PTSL command to list existing signal paths**, so bus-path ids cannot be resolved from the API. **CORRECTED Dec 2, 2026:** an earlier version of this doc claimed output follows the folder once a track is dragged in. Josh reported live that it does **not** — and the probe has since verified the stem folders ARE RoutingFolders, so drag ≠ auto-route stands on its own. The report now lists the output bus per track. **Update Dec 2, 2026:** bus-path ids can be recovered from the template `.ptx` instead (`path_ids.json`, 22 of 38 buses; DRUMS BUS cross-validated) — the probe tests the extracted id first (see TODO #3). |
-| Move a track into a routing folder | ❌ **No such command in the full 138-command PTSL enum.** Manual step (drag in Edit window), listed per-track in the report. The probe tests whether creating a track after a folder member lands it inside (unverified). |
-| Assign a track to a mix group | ❌ **No mix-group command in PTSL** (only clip groups). Manual step, listed per-track in the report. |
-| Read back a track's output | ❌ `Track` has no output field; `GetTrackControlInfo` covers only volume/pan/mute/plugin params. |
+| Set track output | ⚠️ Command exists (`CId_SetTrackMainOutputAssignments`) but there is **no PTSL command to list existing signal paths**, so bus-path ids cannot be resolved from the API. **CORRECTED Dec 2, 2026:** an earlier version of this doc claimed output follows the folder once a track is dragged in. Josh reported live that it does **not** — and the probe has since verified the stem folders ARE RoutingFolders, so drag ≠ auto-route stands on its own. The report now lists the output bus per track. **Update Dec 2, 2026:** bus-path ids can be recovered from the template `.ptx` instead (`path_ids.json`, 22 of 38 buses; DRUMS BUS cross-validated) — the probe tests the extracted id first (see TODO #3). **Or skip ids entirely:** `move_via_ui.py` clicks the Mix-window output selector and picks the bus by name (see TODO #4). |
+| Move a track into a routing folder | ✅ via Hammerspoon, not PTSL: `move_via_ui.py` + `hammerspoon_move.lua` — select tracks via PTSL, then Hammerspoon right-clicks a selected track's nameplate in the Edit window → "Move to..." → folder name (the technique from SoundFlow's public script; NO mouse drag). Verified per-track afterwards via `parent_folder_name`. **Run `move_via_ui.py --diagnose` FIRST** and paste the dump — the AX selectors are written from forum evidence, not a live dump of the session yet. |
+| Assign a track to a mix group | ❌ **No mix-group command in PTSL** (only clip groups). Manual step, listed per-track in the report. (Hammerspoon could do it via the Mix Groups menu in future — not built yet.) |
+| Read back a track's output | ❌ `Track` has no output field; `GetTrackControlInfo` covers only volume/pan/mute/plugin params. (Outputs set by `move_via_ui.py` are verified visually in the Mix window.) |
 
 ## TODOs — verify live on the Mac
 
@@ -267,7 +267,9 @@ joins no group. **Sends are left alone** (Dec 2, per Josh).
    round-trip, insertion-point folder behavior. Record results here.
    (Dec 2, 2026: palette entries are hex `'#AARRGGBB'` — color names
    in config are now matched to the nearest palette hex by RGB
-   distance; insertion test FAILED, folder moves stay manual.)
+   distance; insertion test FAILED — new tracks land outside folders,
+   so folder moves go through `move_via_ui.py` + Hammerspoon, see
+   TODO #4.)
 2. **Import call**: run `probe_capabilities.py --import-test` with a
    file at a different sample rate than the session and confirm the
    copy in the session's Audio Files folder is at the session rate
@@ -287,20 +289,44 @@ joins no group. **Sends are left alone** (Dec 2, per Josh).
    extracted value is either the wrong 8 bytes, or paths use a
    different GUID prefix/format than tracks. Untested hypotheses: a
    different second GUID group for paths, the raw 8-byte hex with no
-   braces/prefix, or a different byte window in the .ptx. Until one
-   lands, outputs stay manual (Option+Shift-set per bus). If it
-   works live, wire the map into `_execute_import` (set each stem's
-   output to its folder's bus by id) and extract the remaining 16
-   buses (LD VOX BUS, SENT EFX, EFX BUS, PIANOS, SYNTHS 1/2,
-   TRANSITIONS, VOX CHOPS, DUBS, HARMS, ADLIBS, BGV 1–3, SENT VFX,
-   MIX BUS — no I/O-region record found for them yet). NOTE: ids come
-   from the template file, so a session built from a *different*
-   template would need its own map.
-4. **Folder-move / group fallback**: if manual dragging gets old, the
-   fallback is free UI automation (Hammerspoon + Accessibility) to
-   drag tracks into folders and set group membership. Not written yet
-   — only build it if the manual steps prove annoying, since scripted
-   dragging in Pro Tools is fragile.
+   braces/prefix, or a different byte window in the .ptx. **The probe
+   now tests this itself** (`--output-test`): it creates a throwaway
+   stereo bus via `CId_CreateSignalPath`, prints the real
+   `SignalPathInfo.id` Pro Tools returns, tries routing the probe
+   track to it, and sweeps the `.ptx` id in 6 string forms (GUID,
+   no braces, zeroed 2nd group, bare groups, raw hex, groups
+   byte-reversed). There is no DeleteSignalPath command, so the
+   throwaway bus must be deleted by hand in I/O Setup afterwards.
+   Until one form lands, outputs go through `move_via_ui.py`
+   (Hammerspoon clicks the output selector and picks the bus by name)
+   or manual Option+Shift-set per bus. If a form works live, wire the
+   map into `_execute_import` (set each stem's output to its folder's
+   bus by id) and extract the remaining 16 buses (LD VOX BUS, SENT
+   EFX, EFX BUS, PIANOS, SYNTHS 1/2, TRANSITIONS, VOX CHOPS, DUBS,
+   HARMS, ADLIBS, BGV 1–3, SENT VFX, MIX BUS — no I/O-region record
+   found for them yet). NOTE: ids come from the template file, so a
+   session built from a *different* template would need its own map.
+4. **Folder moves + outputs via Hammerspoon — BUILT Dec 2, 2026**
+   (`hammerspoon_move.lua` + `move_via_ui.py`), after Josh asked for
+   outside-the-box research: deep research found NO public source
+   documents the signalpath_id format and no PTSL command lists
+   signal paths, but SoundFlow's public script proves the menu
+   technique — right-click a selected track's nameplate →
+   "Move to..." → folder, and set outputs by name
+   (`FolderName(Stereo)`) through the output selector. Pro Tools
+   exposes Edit-window tracks as Accessibility groups (Keyboard
+   Maestro forum proof), so Hammerspoon's `hs.axuielement` (free,
+   raw AX API — the same layer SoundFlow uses, NOT Hammerspoon
+   itself) can do it. Setup: `brew install --cask hammerspoon`,
+   launch it, allow Accessibility, load the Lua file from
+   `~/.hammerspoon/init.lua`. Workflow: import with the GUI/CLI
+   (it writes `prep-move-plan-<stamp>.json` next to the report),
+   then `python3 move_via_ui.py --diagnose` FIRST and paste the dump
+   (the AX selectors are written from forum evidence — the dump is
+   what tunes them), then `python3 move_via_ui.py --plan
+   prep-move-plan-<stamp>.json`. Moves verify via PTSL
+   `parent_folder_name`; outputs are visual-only (PTSL can't read
+   them). Mix-group assignment is still manual.
 5. **Track.color format**: RESOLVED Dec 2, 2026 — Pro Tools reports
    colors as hex `'#AARRGGBB'` (same format as the palette). The
    verification step now compares the read-back hex against the hex
