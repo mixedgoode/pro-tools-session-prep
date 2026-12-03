@@ -59,6 +59,14 @@ Plus, added Dec 3, 2026 (all optional, none change the core job):
      fresh import. Best-effort: if the select step fails, the
      import still counts as succeeded and the summary warns
      instead of failing.
+ 14. AUTO-LAUNCH PRO TOOLS (new-session flow only) — if Pro
+     Tools is closed when a new session is requested, the app
+     opens it (macOS `open -a "Pro Tools"`) and waits up to
+     protools.launch_timeout_seconds (180s default, config.yaml)
+     for the scripting endpoint to answer, then runs the whole
+     session setup itself. Plain import into an open session
+     still fails fast when Pro Tools is closed — there is no
+     session to open there.
 
 It does NOT classify, route, color, or move tracks — the SoundFlow
 script owns folder filing, routing, and coloring now. It does NOT
@@ -138,6 +146,8 @@ from __future__ import annotations
 import argparse
 import datetime
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
+from contextlib import contextmanager
 import json
 import math
 import os
@@ -147,6 +157,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 
@@ -217,6 +228,27 @@ class PrepConfig:
         self.level_clipped = float(level_cfg.get("clipped_peak", 0.999))
         self.level_quiet = float(level_cfg.get("quiet_peak", 0.01))
         self.level_silent = float(level_cfg.get("silent_peak", 0.0001))
+        # Auto-launch (feature 14): when creating a new session
+        # and Pro Tools is not reachable, the app launches it and
+        # waits up to this many seconds for the scripting endpoint
+        # to answer. Cold launch with plugins can be slow — 180s
+        # default. Only the new-session flow launches Pro Tools;
+        # plain import still fails fast when it is closed.
+        protools_cfg = raw.get("protools", {})
+        try:
+            timeout = int(protools_cfg.get("launch_timeout_seconds",
+                                           180))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "protools.launch_timeout_seconds must be a number "
+                "of seconds, got "
+                f"{protools_cfg.get('launch_timeout_seconds')!r}") \
+                from exc
+        if timeout < 1:
+            raise ValueError(
+                "protools.launch_timeout_seconds must be at least "
+                f"1, got {timeout}")
+        self.protools_launch_timeout = timeout
 
 
 # ---------------------------------------------------------------------------
@@ -1545,6 +1577,183 @@ def _import_into_engine(engine, units, cfg, report_path, progress=None,
     return imported_units, failed_units, selected_track_names
 
 
+# ---------------------------------------------------------------------------
+# Pro Tools auto-launch (feature 14 — new-session flow only)
+# ---------------------------------------------------------------------------
+
+def launch_pro_tools() -> None:
+    """Launch Pro Tools with macOS `open` (non-blocking — `open`
+    returns once the app has been asked to launch).
+
+    Tries `open -a "Pro Tools"` first, then
+    `open /Applications/Pro Tools.app`. Raises RuntimeError when
+    the launch command itself fails (e.g. Pro Tools is not
+    installed, or this is not a Mac) so the caller can tell Josh
+    to open Pro Tools by hand and retry. Launching an already
+    running Pro Tools is a harmless no-op (`open` just brings it
+    forward), so this is also safe to call when it is already
+    open."""
+    attempts = (["open", "-a", "Pro Tools"],
+                ["open", "/Applications/Pro Tools.app"])
+    last_err = ""
+    for cmd in attempts:
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True,
+                                  timeout=30)
+        except FileNotFoundError as exc:
+            last_err = f"{cmd[0]} not found ({exc})"
+            continue
+        except OSError as exc:
+            last_err = str(exc)
+            continue
+        if proc.returncode == 0:
+            return
+        last_err = (proc.stderr or "").strip() \
+            or f"exited with status {proc.returncode}"
+    raise RuntimeError(
+        "could not launch Pro Tools (tried `open -a \"Pro Tools\"` "
+        "and `open /Applications/Pro Tools.app`): "
+        f"{last_err} — open Pro Tools by hand and try again")
+
+
+def _attempt_open_engine(open_engine, attempt_timeout: float = 10.0):
+    """One attempt to open an engine and prove it with
+    ptsl_version(). Returns (ctx, engine) with ctx entered — the
+    caller owns the context and must exit it when done.
+
+    The attempt runs in a worker thread with a hard timeout:
+    py-ptsl sets no gRPC deadline, so an attempt that blocks (e.g.
+    Pro Tools showing its first-run authorization dialog for a
+    new registration) would otherwise hang forever and the
+    overall wait timeout would be meaningless. On timeout the
+    worker thread is abandoned (shutdown(wait=False)) — it may
+    hold a half-open channel, but the wait loop just tries again.
+
+    On a failed (non-hanging) attempt the Client closes itself —
+    verified in py-ptsl 602.0.1 client.py: __init__ calls
+    self.close() on grpc.RpcError before re-raising — so no
+    connection leaks from the loop. On a ptsl_version() failure
+    after a successful open, the context is exited here.
+    Raises TimeoutError when the attempt hangs past
+    attempt_timeout, or the attempt's own exception."""
+    def _open():
+        ctx = open_engine(company_name="GoodePrep",
+                          application_name="prep_session.py")
+        try:
+            engine = ctx.__enter__()
+        except Exception:
+            raise
+        try:
+            engine.ptsl_version()
+        except Exception:
+            try:
+                ctx.__exit__(None, None, None)
+            except Exception:
+                pass
+            raise
+        return ctx, engine
+
+    ex = ThreadPoolExecutor(max_workers=1)
+    try:
+        fut = ex.submit(_open)
+        return fut.result(timeout=attempt_timeout)
+    except FuturesTimeoutError as exc:
+        raise TimeoutError(
+            f"opening the Pro Tools connection timed out after "
+            f"{attempt_timeout:.0f}s") from exc
+    finally:
+        ex.shutdown(wait=False)
+
+
+def _poll_for_engine(open_engine, timeout_seconds: float,
+                     progress=None):
+    """Poll until the PTSL endpoint answers. Returns (ctx, engine)
+    with ctx entered — the caller owns the context.
+
+    Each attempt is capped at 10s (see _attempt_open_engine), and
+    attempts are ~2s apart, so the overall wait never runs far
+    past timeout_seconds. progress("waiting", elapsed, timeout,
+    message) is reported per attempt so the GUI status shows the
+    wait, and the CLI prints a line every 30s. Raises RuntimeError
+    with a clear timeout message when the deadline passes."""
+    deadline = time.monotonic() + timeout_seconds
+    start = time.monotonic()
+    last_heartbeat = 0
+    print("Opening Pro Tools…")
+    if progress is not None:
+        progress("waiting", 0, int(timeout_seconds),
+                 "Opening Pro Tools…")
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(
+                f"Pro Tools did not become ready within "
+                f"{int(timeout_seconds)} seconds — open it by hand "
+                f"and try again. If it is open, check scripting is "
+                f"enabled (Setup > Preferences > Collaboration, or "
+                f"Preferences > Operation > Scripting in 2026.x) "
+                f"and allow the authorization dialog for "
+                f"'GoodePrep / prep_session.py' if one is showing.")
+        try:
+            ctx, engine = _attempt_open_engine(
+                open_engine,
+                attempt_timeout=min(10.0, max(remaining, 1.0)))
+            elapsed = int(time.monotonic() - start)
+            print(f"Pro Tools is ready (took {elapsed}s).")
+            if progress is not None:
+                progress("waiting", elapsed, int(timeout_seconds),
+                         f"Pro Tools is ready ({elapsed}s)")
+            return ctx, engine
+        except Exception:
+            pass
+        elapsed = int(time.monotonic() - start)
+        if progress is not None:
+            progress("waiting", elapsed, int(timeout_seconds),
+                     f"Opening Pro Tools… ({elapsed}s)")
+        if elapsed - last_heartbeat >= 30:
+            print(f"Still waiting for Pro Tools… ({elapsed}s)")
+            last_heartbeat = elapsed
+        time.sleep(min(2.0, max(0.0, deadline - time.monotonic())))
+
+
+@contextmanager
+def _open_engine_for_new_session(cfg: PrepConfig, progress=None):
+    """Yield a ready engine for the new-session flow, launching
+    Pro Tools first when it is not reachable.
+
+    Fast path: Pro Tools already running — the first attempt
+    succeeds and no launch happens. Otherwise Pro Tools is
+    launched (macOS `open`, harmless if it is already running)
+    and the endpoint is polled until it answers or
+    cfg.protools_launch_timeout expires. The wait reports through
+    progress("waiting", …) so the GUI status shows it — and the
+    wait always runs wherever execute() runs (the GUI's APPLY
+    background worker thread, never the main thread).
+
+    Raises RuntimeError with a complete message when the launch
+    command fails, py-ptsl is missing, or the wait times out —
+    the caller prints it and exits. SystemExit raised inside the
+    `with` block (e.g. template not found) propagates untouched.
+    """
+    open_engine, _pt = _import_ptsl()
+    ctx = engine = None
+    try:
+        ctx, engine = _attempt_open_engine(open_engine)
+    except Exception:
+        print("Pro Tools is not responding — launching it…")
+        launch_pro_tools()
+        ctx, engine = _poll_for_engine(
+            open_engine, cfg.protools_launch_timeout, progress)
+    try:
+        yield engine
+    finally:
+        if ctx is not None:
+            try:
+                ctx.__exit__(None, None, None)
+            except Exception:
+                pass
+
+
 def _execute_import(units: list[tuple[ImportItem, Path]],
                     cfg: PrepConfig, results: list[ImportItem],
                     report_path: Path | None,
@@ -1599,14 +1808,15 @@ def _execute_import_new_session(
     — the builder's defaults are left alone and the resulting rate
     is verified afterwards by the SRC check in _import_into_engine.
 
+    Pro Tools is launched first when it is not reachable
+    (feature 14 — _open_engine_for_new_session): the app opens
+    it and waits for the scripting endpoint, then runs the whole
+    setup itself. The plain-import flow (_execute_import) does
+    NOT do this — it still fails fast when Pro Tools is closed.
+
     Returns (imported_units, failed_units, selected_track_names).
     Exits (nothing imported) when the template is not found or the
     new session does not become the open session."""
-    try:
-        open_engine, _pt = _import_ptsl()
-    except RuntimeError as exc:
-        print(f"ERROR: {exc}")
-        sys.exit(1)
     template_name = new_session["template_name"]
     template_group = new_session.get("template_group", "")
     session_name = sanitize_session_name(new_session["session_name"])
@@ -1617,14 +1827,13 @@ def _execute_import_new_session(
         print(f"ERROR: could not create session location "
               f"{location}: {exc}")
         sys.exit(1)
-    print(f"Creating session '{session_name}' from template "
-          f"'{template_name}'"
-          + (f" (group '{template_group}')" if template_group
-             else " (top-level template)")
-          + f" in {location} ...")
     try:
-        with open_engine(company_name="GoodePrep",
-                         application_name="prep_session.py") as engine:
+        with _open_engine_for_new_session(cfg, progress) as engine:
+            print(f"Creating session '{session_name}' from template "
+                  f"'{template_name}'"
+                  + (f" (group '{template_group}')" if template_group
+                     else " (top-level template)")
+                  + f" in {location} ...")
             try:
                 engine.create_session_from_template(
                     template_group, template_name, session_name,
@@ -1658,6 +1867,11 @@ def _execute_import_new_session(
                               "template_group": template_group,
                               "session_name": session_name,
                               "location": str(location)})
+    except RuntimeError as exc:
+        # Launch failure / wait timeout / py-ptsl missing — the
+        # message is already complete.
+        print(f"ERROR: {exc}")
+        sys.exit(1)
     except Exception as exc:
         print(f"ERROR: could not connect to Pro Tools: {exc}")
         print("Is Pro Tools open with scripting enabled? (Setup > "
