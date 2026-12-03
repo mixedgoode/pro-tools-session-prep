@@ -102,6 +102,53 @@ core job):
     still fails fast with "could not connect" when Pro Tools is
     closed.
 
+16. **Per-file kind override + editable track names** (Dec 3,
+    2026, adapted from Scott's Session Setup — see "Credit"):
+    double-click a preview row's Track cell to rename it, or its
+    Action cell (or the "Rename…" / "Set kind…" buttons) to flip
+    its kind — stem (the probe's decision), mono (force one mono
+    track), stereo (force as-is stereo), reference (reference
+    mix). Overrides flow into the import plan and the report, and
+    edited names re-run the duplicate-name flag and the
+    already-in-session check before APPLY. A file marked
+    reference gets a " ref" marker appended to its track name
+    when it does not already carry a ref token (demo / rough /
+    reference / ref), because the SoundFlow script moves
+    demo/rough/reference audio onto REF by TRACK NAME — the name
+    marker is the whole mechanism; there is no second REF path
+    in this app. CLI: `--rename OLD=NEW` and
+    `--kind FILE=mono|stereo|reference` (repeatable, exact match
+    only — an unmatched key stops the run with an error, never a
+    guess).
+17. **Post-import jobs as opt-in toggles** (Dec 3, 2026, adapted
+    from Scott's Session Setup — see "Credit"): two checkboxes
+    in the GUI (both OFF by default) and two CLI flags
+    (`--strip-silence`, `--batch-fades`). The preview lists
+    which jobs will run. Strip silence runs on the prepared
+    copies before import (ffmpeg silenceremove, Scott's
+    defaults in `config.yaml` `jobs.strip_silence`, re-probed
+    afterwards; never the originals). Batch fades runs on the
+    new tracks after import (PTSL `create_batch_fades`, preset
+    name from `config.yaml` `jobs.batch_fades`). See
+    "Post-import jobs" below for what was dropped and why, and
+    what still needs a first live check.
+18. **Fake-stereo upgrade** (Dec 3, 2026, adapted from Scott's
+    Session Setup — see "Credit"): a stereo file that is one
+    mono signal at two levels is now caught as dual-mono
+    (level-offset) by a gain-matched residual test (residual
+    −80 dB, tolerance 0.1 dB — Scott's numbers, reimplemented
+    from the astats measurements, no numpy). The preview shows
+    the offset and a suggested pan (e.g. "mono (dual-mono,
+    level-offset −6.0 dB, pan −41)"); the mono render comes
+    from the louder side, gain-compensated by the pan depth
+    (config `fake_stereo.pan_depth_db`, default −3 dB, capped
+    so the peak never exceeds 0.998). The pan is reported, not
+    applied — py-ptsl has no pan-set op — so set it by hand in
+    Pro Tools if you want it. The plain identical case is
+    unchanged (louder — i.e. left — channel as-is, no boost).
+    Full-file measurement, no decode cap: a mono intro followed
+    by real stereo stays stereo.
+
 It does NOT classify, route, color, or move tracks — the SoundFlow script
 (`Prep_Selected_Tracks__Classify_Move_Route_Color.js`) owns folder filing,
 routing, and coloring after import. It does NOT do any audio analysis for
@@ -167,6 +214,15 @@ python -m pip install py-ptsl==602.0.1 pyyaml
    - Notes also carry level warnings (`CLIPPED`, `very quiet`,
      `silent`) and `ALREADY IN SESSION` marks (orange) from the
      "Check against open session" button — warnings only.
+   - Double-click a row's Track cell to rename it, or its Action
+     cell to change its kind (stem / mono / stereo / reference);
+     the "Rename…" and "Set kind…" buttons do the same. Edited
+     names re-run the duplicate-name flag and the
+     already-in-session check before APPLY.
+   - "Post-import jobs" checkboxes (strip silence, batch fades)
+     are OFF by default; ticked jobs are listed in the detail
+     line and run only after a successful import (strip silence
+     runs on the prepared copies before import).
 3. Optional: tick "Create a new session from a template, then import
    into it" and fill in the session name (prefilled from the folder
    name, editable), pick the template from the dropdown (or type a
@@ -193,12 +249,88 @@ python3 prep_session.py /path/to/stems --new-session "Song Name" \
     [--session-location ~/Sessions]
 python3 prep_session.py --undo-last          # delete the last import's tracks
 python3 prep_session.py --list-templates     # list the session templates found
+python3 prep_session.py /path/to/stems --rename OLD=NEW --kind FILE=mono
+    # per-file overrides (repeatable, exact match only; unmatched keys stop the run)
+python3 prep_session.py /path/to/stems --strip-silence --batch-fades
+    # post-import jobs (both OFF by default; preview lists them)
 ```
 
 Same preview as the GUI, printed to the terminal. Problem files are
 resolved interactively (`[s]kip / [a]s-is / [q]uit`), then type `APPLY`
 to import. `--dry-run` stops after the preview. The CLI never defaults
 to the remembered folder — `--last` is the explicit opt-in.
+
+## Post-import jobs (opt-in, all OFF by default)
+
+Two jobs, both adapted from Scott's Session Setup (see "Credit").
+Enable them per run in the GUI ("Post-import jobs" checkboxes) or
+on the CLI (`--strip-silence`, `--batch-fades`). The preview lists
+which jobs will run, and the report records what each job did.
+
+- **Strip silence** — ffmpeg `silenceremove` on the prepared
+  copies before import (never the originals; a file imported
+  as-is is copied into the work dir first). Scott's defaults from
+  his `config.default.json` strip section: threshold −78 dB, min
+  length 2000 ms, start pad 2000 ms, end pad 2654 ms — all tunable
+  in `config.yaml` under `jobs.strip_silence`. The trimmed copy is
+  re-probed; if nothing audible is left, the run stops before
+  anything is imported. Divergence from Scott: he drives Pro
+  Tools' Strip Silence window with Accessibility clicks; ours is
+  ffmpeg on copies, testable headless. Note: ffmpeg's
+  `start_silence`/`stop_silence` are the amounts of silence to
+  KEEP at each end, so the keep amount is max(pad, min length) —
+  the pads need no second pass.
+- **Batch fades** — PTSL `create_batch_fades(preset_name,
+  adjust_bounds)` on each newly imported track after import (the
+  track is selected, all its clips are selected, then the fades
+  op runs). Preset name from `config.yaml`
+  `jobs.batch_fades.preset_name` — default `"1"`, Scott's default
+  preset slot; PTSL wants a preset NAME, so if Pro Tools reports
+  the preset does not exist, set the real preset name there.
+  Best-effort per track: a failure is recorded in the report and
+  the rest still run; it never fails the import. **First live
+  try: enable it for ONE track and check the fades land on that
+  track only** — whether `select_all_clips_on_track` sets the
+  timeline selection the fades op works on could not be verified
+  headless (no Pro Tools here).
+
+Dropped (not built), with reasons — all verified against the
+py-ptsl 602.0.1 wheel (`ptsl/engine.py` + `ptsl/ops/`):
+
+- **Duplicate playlists** — no PTSL op exists. There are only
+  `GetTrackPlaylists` / `GetPlaylistElements` (reads); nothing
+  creates or duplicates a playlist.
+- **Inputs to no input** — no op sets a track's input path. Only
+  `SetTrackInputMonitorState` (monitor on/off) exists.
+- **Insert a plugin on every stem** — `TrackSectionId` InsertA–J
+  exist as enums, but no op inserts a plugin on an insert slot.
+- **Setting the pan** (for fake-stereo level-offset files) — no
+  pan-set op exists either; the suggested pan is reported in the
+  preview and the report, not applied.
+
+Scott drives the dropped jobs through his Accessibility helper,
+which clicks Pro Tools' real UI. That route is deliberately out of
+scope here (fragile across Pro Tools versions, and Josh has not
+asked for UI automation) — if he ever wants one of these, it needs
+a PTSL op to appear or a deliberate decision to add AX clicking.
+
+## Credit — Scott's Session Setup
+
+Scott (a friend of Josh's) shared his "Session Setup" app (0.1
+alpha) and gave permission to lift his code — Josh confirmed Dec 3,
+2026: "We have his okay to lift his code, it's not a plugin for
+sale." His code was NOT copied: the three features above are
+reimplementations of his ideas in this app's architecture, using
+his numbers as starting defaults (fake-stereo residual −80 dB and
+tolerance 0.1 dB; strip-silence threshold −78 dB / 2000 ms /
+2000 ms / 2654 ms; batch-fades preset 1; per-file kind overrides
+with editable track names). Where this app deliberately diverges
+from his approach — ffmpeg strip silence instead of AX clicks,
+a two-stage residual measurement because astats cannot reach
+−80 dB by the identities alone, a config pan depth instead of
+reading the session's, dropped jobs with no PTSL op — the reasons
+are documented in `prep_session.py` next to the code. Thank you,
+Scott.
 
 ## How L/R combining and dual-mono detection work
 
@@ -213,6 +345,19 @@ per channel:
   0.00; mp3-encoded duplicates measure small but non-zero, hence the
   tolerance — it is tight enough that genuinely different content (a real
   stereo image) measures far above it.
+- **Level-offset dual mono** (same signal at two levels, e.g. one side
+  −6 dB): the identical test misses it, so a gain-matched residual test
+  runs next — best-fit gain g from the L-R diff and (L+R)/2 sum
+  identities, then the residual L − g·R measured directly in a second
+  ffmpeg run (the identity-only residual cannot reach −80 dB: astats
+  prints to 6 decimals and the variance subtraction cancels — verified
+  Dec 3, 2026, a −6 dB file measures −69 dB by the identities but
+  −91.7 dB direct). At/below −80 dB residual (Scott's number) the file
+  is one mono signal: rendered from the louder side, gain-compensated
+  by the pan depth (default −3 dB, capped so the peak never exceeds
+  0.998), with the offset and a suggested pan in the preview (the pan
+  is reported, not applied — no PTSL pan op). Full-file measurement,
+  no decode cap, so a mono intro followed by real stereo stays stereo.
 - A pair side with different content on both channels is **flagged** as a
   problem and never combined — the preview asks whether to skip the pair
   or import both files as-is.
