@@ -6,13 +6,16 @@ and how, and only touches Pro Tools after you type `APPLY`. Then it imports
 the stems as new tracks (Copy, session sample rate) and prints a
 verification report naming any mismatch.
 
-**Status: refactored Dec 3, 2026. NOT tested live** — Pro Tools is not
-installed on the machine this was written on. Run `probe_capabilities.py`
-first with the template open (see below).
+**Status: APPLY tested live Dec 3, 2026 (~2:00pm PT)** — the import path
+works against Pro Tools 2026.11.1. The seven features added Dec 3
+(~2:05pm PT, below) are verified headless only — Pro Tools is not
+installed on the machine this was written on, so Josh live-tests them
+after pulling. Run `probe_capabilities.py` first with the template open
+(see below).
 
 ## What the app does — and what it does NOT do
 
-The app does exactly four things:
+The app's core job is four things:
 
 1. **Import stems** into the open Pro Tools session with Pro Tools' own
    Import Audio — Copy (never Add/link), converted to the session sample
@@ -32,6 +35,39 @@ The app does exactly four things:
 4. **Sample-rate conversion** to the session rate (Pro Tools does it on
    import — see below).
 
+Plus seven features added Dec 3, 2026 (all optional, none change the
+core job):
+
+5. **Zip input** — pick a `.zip` of stems and it is extracted (stdlib
+   `zipfile`) and scanned like a folder. `__MACOSX/` and hidden entries
+   are skipped; archives over 2 GB or 500 entries are refused clearly.
+6. **Level warnings in the preview** — clipped (peak ≥ 0.999), very
+   quiet (peak < 0.01), and silent (peak < 0.0001) stems are flagged
+   from the probe's peak measurements. Warnings only — they never block
+   an import or change a decision. Thresholds are tunable in
+   `config.yaml` (`level_warnings`).
+7. **"Already in the session" check** (opt-in) — compares preview track
+   names with the open session's tracks and warns about duplicates
+   before import. Never auto-skips anything. The preview still works
+   with no Pro Tools open.
+8. **Undo last import** — reads the latest import report and deletes
+   exactly the tracks it lists, only in the matching session.
+9. **Remembered settings** — last stems folder, template name/group,
+   and session location persist in `~/.goode_prep_settings.json`
+   (home dir, NOT the git checkout, so pulls never touch it). The GUI
+   prefills them on launch; the CLI keeps requiring an explicit path
+   (or `--last`).
+10. **New session from template** — create a fresh session from a
+    named Pro Tools template (default "JG Mix Template", editable and
+    remembered) and import the stems into it, on one engine
+    connection. You name the new session. The app never assumes
+    anything about the template's contents — see "Sharing the app".
+11. **Progress bar on import** — APPLY runs in a background thread;
+    the import goes in chunks of 5 files per `import_audio` call, the
+    bar moves per file (prepare) and per chunk (import), and if a
+    chunk fails the rest still run and the summary reports exactly
+    which files imported and which did not.
+
 It does NOT classify, route, color, or move tracks — the SoundFlow script
 (`Prep_Selected_Tracks__Classify_Move_Route_Color.js`) owns folder filing,
 routing, and coloring after import. It does NOT do any audio analysis for
@@ -47,7 +83,7 @@ imported as a track named after the file.
 | `prep_session.py` | The script. Preview → confirm → import → verify. |
 | `prep_gui.py` | The same flow in a window (tkinter, no new dependencies). See "GUI" below. |
 | `setup.py` + `build_app.sh` | One-time packaging: builds the double-clickable `ProToolsSessionPrep.app` (Mac only). |
-| `config.yaml` | The only configuration: filename cleanup + L/R pair mode (`stereo` / `two-mono`). No folder map anymore. |
+| `config.yaml` | The only configuration: filename cleanup + L/R pair mode (`stereo` / `two-mono`) + level-warning thresholds. No folder map anymore. |
 | `probe_capabilities.py` | Live capability probe (throwaway track). Run first. |
 | `README.md` | This file. |
 
@@ -77,7 +113,9 @@ python -m pip install py-ptsl==602.0.1 pyyaml
 ~/venv/bin/python ~/Downloads/pro-tools-session-prep/prep_gui.py
 ```
 
-1. Click "Choose stems folder…" and pick the folder of stems.
+1. Click "Choose stems folder…" and pick the folder of stems — or
+   "Choose .zip…" and pick a zip of stems (extracted and scanned in
+   one step). The last folder is remembered and prefilled on launch.
 2. Preview table: file, track name, action, sample rate, notes.
    - `import stereo` — normal stereo file, L/R differ.
    - `import mono` — mono file.
@@ -92,19 +130,39 @@ python -m pip install py-ptsl==602.0.1 pyyaml
      sides with different content on both channels. Resolve them with
      "Skip selected" / "Import selected as-is" / "Skip all problems"
      before APPLY — the APPLY button stays disabled until they are.
-3. Click "APPLY — import into Pro Tools" and confirm. Nothing imports
-   before APPLY. After the import, run the SoundFlow script on the
-   imported tracks to file, route, and color them.
+   - Notes also carry level warnings (`CLIPPED`, `very quiet`,
+     `silent`) and `ALREADY IN SESSION` marks (orange) from the
+     "Check against open session" button — warnings only.
+3. Optional: tick "Create a new session from a template, then import
+   into it" and fill in the session name (prefilled from the folder
+   name, editable), the template name (default "JG Mix Template"),
+   the template group (blank = top-level template), and where to
+   save it. See "New session from template" below.
+4. Click "APPLY — import into Pro Tools" and confirm. Nothing imports
+   before APPLY. The import runs in the background with a progress
+   bar; the window stays responsive. After the import, run the
+   SoundFlow script on the imported tracks to file, route, and
+   color them.
+5. "Undo last import…" deletes exactly the tracks from the latest
+   import report (only in the matching session).
 
 ## CLI
 
 ```sh
 python3 prep_session.py /path/to/stems [--config config.yaml] [--dry-run]
+python3 prep_session.py /path/to/stems.zip   # zips are extracted + scanned
+python3 prep_session.py --last               # reuse the remembered folder
+python3 prep_session.py /path/to/stems --check-session
+python3 prep_session.py /path/to/stems --new-session "Song Name" \
+    [--template "JG Mix Template"] [--template-group ""] \
+    [--session-location ~/Sessions]
+python3 prep_session.py --undo-last          # delete the last import's tracks
 ```
 
 Same preview as the GUI, printed to the terminal. Problem files are
 resolved interactively (`[s]kip / [a]s-is / [q]uit`), then type `APPLY`
-to import. `--dry-run` stops after the preview.
+to import. `--dry-run` stops after the preview. The CLI never defaults
+to the remembered folder — `--last` is the explicit opt-in.
 
 ## How L/R combining and dual-mono detection work
 
@@ -176,7 +234,85 @@ next to the script) one line per imported track: the action taken, and
 the SRC verdict for its copy in the session's Audio Files folder —
 `SRC OK (44k -> 48k)`, `MISMATCH` (copy rate ≠ session rate — check the
 file), or `not verified` (copy not found / session rate unreadable).
-A mismatch is reported, never fixed silently.
+A mismatch is reported, never fixed silently. Files that did not
+import (a failed chunk) get a `FAILED` line instead, and the report's
+`failed` list names them — the summary says how many imported and how
+many did not. The report also records the tracks' actual names in Pro
+Tools (it renames on collision, e.g. "KICK" -> "KICK 01"), which is
+what "Undo last import" deletes.
+
+## New session from template
+
+Tick the box in the GUI (or pass `--new-session "Song Name"` on the
+CLI) and the app creates a fresh session from a Pro Tools template
+before importing — one engine connection for the whole run:
+
+- **Session name** — you type it (prefilled from the stems folder
+  name). Illegal characters (`/ \ : * ? " < > |`) are replaced with `-`.
+- **Template** — default "JG Mix Template", editable, remembered.
+- **Template group** — the folder the template sits in under Session
+  Templates in Pro Tools (Dashboard > Session Templates). Blank means
+  a top-level template. If Pro Tools cannot find the template, the run
+  stops before importing anything and tells you to check the name and
+  group.
+- **Save in** — where the new `.ptx` goes (remembered).
+
+The template defines the new session's sample rate, format, and I/O —
+the app does not set them (it only passes the template's name and
+group to Pro Tools). The SRC check after import reports the actual
+session rate, so a template at a different rate than the stems still
+shows up as `SRC OK (44k -> 48k)` per track. The first time the app
+connects, Pro Tools asks you to authorize it — allow
+'GoodePrep / prep_session.py'.
+
+## Undo last import
+
+"Undo last import…" (GUI) or `prep_session.py --undo-last` (CLI)
+reads the newest `prep-report-*.txt` next to the script, shows its
+session, timestamp, and track list, and asks for confirmation
+(`UNDO` on the CLI). It then deletes exactly those tracks — only
+exact name matches, only in the currently open session. If the open
+session's name does not match the report's session, it refuses and
+tells you to open the right session first. It reports which tracks
+were deleted, which were already gone, and which are still present
+(delete those by hand). It never deletes anything not listed in that
+report.
+
+## Sharing the app (template-agnostic by design)
+
+The Python app never assumes anything about the template's contents:
+no folder names, bus names, colors, or track names are hardcoded or
+read from the template anywhere in `prep_session.py` / `prep_gui.py`.
+It only needs the template's NAME to create a session from it, so:
+
+- Josh can rename or restructure his template freely — he just
+  updates the remembered template name (the Template field in the
+  GUI, or `--template` on the CLI) if he renames it.
+- Anyone else can use the app with their own template: type their
+  template's name (and group, if it sits in one) in the GUI's
+  Template fields, or pass `--template "Their Template"
+  --template-group "Group"`. No code changes, no config file edits.
+- The SoundFlow script is the only part that knows Josh's template
+  layout (folders, buses, colors) — that stays separate, in the
+  SoundFlow scripts, not in this app.
+
+## Remembered settings
+
+`~/.goode_prep_settings.json` (home directory, NOT the git checkout):
+
+```json
+{
+  "last_stems_folder": "/path/to/last/stems",
+  "last_session_location": "/path/to/sessions",
+  "template_name": "JG Mix Template",
+  "template_group": ""
+}
+```
+
+The GUI prefills these on launch (and auto-previews the last stems
+folder if it still exists). The CLI only uses them with `--last` or
+`--new-session` — it never silently defaults to the remembered
+folder.
 
 ## Build the .app (Mac only)
 
