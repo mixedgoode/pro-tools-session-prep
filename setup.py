@@ -29,8 +29,12 @@ OPTIONS = {
     # imported lazily (inside resolve_ffmpeg) and ships the ffmpeg
     # binary as package data, so it must be listed as a package for
     # py2app to copy the whole thing (binary included) into the .app.
-    "packages": ["yaml", "ptsl", "imageio_ffmpeg"],
-    "includes": ["ptsl.PTSL_pb2"],
+    # numpy is the same story for the spectral analyzer (analyze_stems
+    # imports it at module level), and analyze_stems itself is listed
+    # explicitly so the .app always bundles it even though
+    # prep_session.py imports it at top level.
+    "packages": ["yaml", "ptsl", "imageio_ffmpeg", "numpy"],
+    "includes": ["ptsl.PTSL_pb2", "analyze_stems"],
     "plist": {
         # NB: py2app names the bundle from CFBundleName, so keep this
         # free of spaces — the workflow's .dmg step and the README
