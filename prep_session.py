@@ -46,6 +46,12 @@ Plus, added Dec 3, 2026 (all optional, none change the core job):
      files per import_audio call, reporting progress per file
      (prepare) and per chunk (import), with partial-success
      reporting if a chunk fails.
+ 12. TEMPLATE DROPDOWN — the app reads the Pro Tools session
+     templates in ~/Documents/Pro Tools/Session Templates and
+     offers them as a dropdown, so the template name/group never
+     has to be typed from memory. Manual entry still works for
+     templates the scan cannot see (factory templates live in
+     the Pro Tools app bundle, not in that folder).
 
 It does NOT classify, route, color, or move tracks — the SoundFlow
 script owns folder filing, routing, and coloring now. It does NOT
@@ -105,6 +111,7 @@ USAGE
       [--template "JG Mix Template"] [--template-group ""] \
       [--session-location ~/Sessions]
   python3 prep_session.py --undo-last          # delete the last import's tracks
+  python3 prep_session.py --list-templates     # list the session templates found
   * Preview first, always. Type APPLY at the prompt to execute.
   * --dry-run stops after the preview (no Pro Tools connection).
 
@@ -254,6 +261,64 @@ def update_settings(path: Path | None = None, **kwargs) -> dict:
             settings[key] = value
     save_settings(settings, path)
     return settings
+
+
+# ---------------------------------------------------------------------------
+# Session templates (feature 12)
+# ---------------------------------------------------------------------------
+
+# Pro Tools user templates are .ptxt files in ~/Documents/
+# Pro Tools/Session Templates. The template_group PTSL wants is the
+# folder the template sits in under that root ("" for a top-level
+# template). Factory templates ship inside the Pro Tools app
+# bundle, so the scan never sees them — manual entry still works
+# for those.
+DEFAULT_TEMPLATES_DIR = (Path.home() / "Documents" / "Pro Tools"
+                         / "Session Templates")
+TEMPLATES_DIR_ENV = "PREP_TEMPLATES_DIR"
+
+
+def default_templates_dir() -> Path:
+    """Templates dir: PREP_TEMPLATES_DIR wins when set (also how
+    the feature is tested headless with a fake folder), else the
+    Pro Tools default."""
+    override = os.environ.get(TEMPLATES_DIR_ENV)
+    return Path(override).expanduser() if override \
+        else DEFAULT_TEMPLATES_DIR
+
+
+def scan_session_templates(templates_dir: Path | None = None
+                           ) -> list[tuple[str, str]]:
+    """(group, name) for every .ptxt template under the templates
+    dir, sorted. group is the parent folder's path relative to the
+    templates root ("" for top-level templates); name is the file
+    stem — the name Pro Tools shows in Dashboard > Session
+    Templates. Hidden files/folders are skipped, *.ptxt matches
+    case-insensitively. A missing dir returns [] — never raises,
+    so the GUI just falls back to manual entry."""
+    root = Path(templates_dir) if templates_dir is not None \
+        else default_templates_dir()
+    if not root.is_dir():
+        return []
+    found: dict[tuple[str, str], None] = {}
+    for path in root.rglob("*"):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(root)
+        if any(part.startswith(".") for part in rel.parts):
+            continue
+        if path.suffix.lower() != ".ptxt":
+            continue
+        group = str(rel.parent) if str(rel.parent) != "." else ""
+        found[(group, path.stem)] = None
+    return sorted(found, key=lambda pair: (pair[0].lower(),
+                                           pair[1].lower()))
+
+
+def template_label(group: str, name: str) -> str:
+    """Display label for a template in the dropdown: the name
+    alone for a top-level template, "Name  (Group)" otherwise."""
+    return f"{name}  ({group})" if group else name
 
 
 # ---------------------------------------------------------------------------
@@ -1704,6 +1769,29 @@ def _run_undo_last() -> int:
     return 0
 
 
+def _run_list_templates() -> int:
+    """CLI --list-templates: print the discovered templates
+    (group + name, one per line) and exit. Exit 0 even when none
+    are found — an empty list is information, not an error."""
+    templates_dir = default_templates_dir()
+    templates = scan_session_templates(templates_dir)
+    if not templates:
+        print(f"No session templates found in {templates_dir}")
+        print("User templates are .ptxt files in ~/Documents/Pro "
+              "Tools/Session Templates — factory templates ship "
+              "inside the Pro Tools app bundle and are not listed "
+              "here. You can still type a template name and group "
+              "by hand with --template / --template-group.")
+        return 0
+    print(f"Session templates in {templates_dir}:")
+    for group, name in templates:
+        if group:
+            print(f"  {group} / {name}")
+        else:
+            print(f"  {name}  (top-level)")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Import stems into the open Pro Tools session "
@@ -1741,9 +1829,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--undo-last", action="store_true",
                         help="Delete the tracks from the latest import "
                              "report (asks first, session must match)")
+    parser.add_argument("--list-templates", action="store_true",
+                        help="List the Pro Tools session templates "
+                             "found in ~/Documents/Pro Tools/Session "
+                             "Templates (or $PREP_TEMPLATES_DIR) "
+                             "and exit")
     args = parser.parse_args(argv)
     if args.undo_last:
         return _run_undo_last()
+    if args.list_templates:
+        return _run_list_templates()
     settings = load_settings()
     if args.stems_dir is None:
         if args.last:
