@@ -7,6 +7,18 @@
 # The app is unsigned (no Apple Developer account yet) — first open
 # needs right-click > Open. See README.md "Getting a ready-to-open
 # package" for the full flow.
+#
+# WHY HOMEBREW PYTHON (Dec 2, 2026 — launch-error fix):
+# The first green build used actions/setup-python's Python 3.12. It
+# built fine, but the shipped .app crashed on launch with
+#   _tkinter.TclError: Can't find a usable init.tcl
+# py2app never bundled Tcl/Tk: setup-python's Tcl lives in
+# /Library/Frameworks/Python.framework/Versions/3.12/lib/tcl8.6, a
+# layout py2app's tkinter recipe doesn't copy, and that path doesn't
+# exist on the user's Mac at all. Homebrew's python@3.12 +
+# python-tk@3.12 is a proper framework build whose Tcl/Tk py2app
+# does bundle. The build now FAILS loudly if init.tcl is missing
+# from the finished .app, so a broken bundle can never ship again.
 
 name: Build macOS app
 
@@ -21,26 +33,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Check tkinter is available
-        run: python3.12 -c "import tkinter; print('tkinter OK')"
-
-      - name: Install dependencies
+      - name: Install Homebrew Python 3.12 with Tk
         run: |
-          python3.12 -m pip install --upgrade pip
-          python3.12 -m pip install py-ptsl==602.0.1 pyyaml py2app imageio-ffmpeg
+          brew install python@3.12 python-tk@3.12
+          BREW_PY="$(brew --prefix)/opt/python@3.12/bin/python3.12"
+          echo "BREW_PY=$BREW_PY" >> "$GITHUB_ENV"
+          echo "$(brew --prefix)/opt/python@3.12/bin" >> "$GITHUB_PATH"
+          "$BREW_PY" -c "import tkinter, pathlib; lib = tkinter.Tcl().eval('info library'); print('tkinter OK, Tcl lib:', lib); assert pathlib.Path(lib, 'init.tcl').exists(), 'init.tcl missing'"
 
       - name: Build the app
-        run: ./build_app.sh
+        run: PY="$BREW_PY" ./build_app.sh
 
       - name: Make the .dmg
         run: |
+          ls dist/
+          APP=$(ls -d dist/*.app | head -n 1)
+          echo "Found app: $APP"
           hdiutil create -volname ProToolsSessionPrep \
-            -srcfolder dist/ProToolsSessionPrep.app \
+            -srcfolder "$APP" \
             -ov -format UDZO ProToolsSessionPrep.dmg
 
       - name: Upload the .dmg
