@@ -2905,13 +2905,35 @@ def _execute_import_new_session(
                       "Nothing was imported.")
                 sys.exit(1)
             # The new session should now be the open session — prove
-            # it before importing anything into it.
-            try:
-                actual = engine.session_name()
-            except Exception as exc:
+            # it before importing anything into it. Pro Tools can
+            # take a moment to open the session after create
+            # returns, so poll briefly instead of checking once:
+            # a single immediate session_name() call can raise
+            # PT_NoOpenedSession (ErrType 106) while the session
+            # is still opening. If a Pro Tools dialog is blocking
+            # the open (e.g. save changes / missing plug-in), the
+            # poll simply expires and the message below says so.
+            actual = None
+            last_err: Exception | None = None
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                try:
+                    actual = engine.session_name()
+                    break
+                except Exception as exc:  # noqa: BLE001 - retry
+                    last_err = exc
+                    time.sleep(0.5)
+            if actual is None:
                 print("ERROR: the session was created but Pro Tools "
-                      "did not report an open session: "
-                      f"{_cmd_err(exc)}")
+                      "did not report an open session after 15s: "
+                      f"{_cmd_err(last_err) if last_err else 'unknown'}")
+                print("Check Pro Tools for a waiting dialog (it may "
+                      "be asking about saving or a missing plug-in) "
+                      "— answer it, then import into the open "
+                      "session. If the session file exists but "
+                      "Pro Tools has nothing open, open it by hand "
+                      "and import into the open session instead. "
+                      "Nothing was imported.")
                 sys.exit(1)
             if normalize(actual) != normalize(session_name):
                 print(f"ERROR: created '{session_name}' but the open "
