@@ -34,12 +34,15 @@ python3.12 --version
 cd ~/pro-tools-session-prep
 python3.12 -m venv venv
 source venv/bin/activate
-python -m pip install py-ptsl==602.0.1 pyyaml
+python -m pip install py-ptsl==602.0.1 pyyaml numpy
+# numpy is needed for the automatic spectral analysis of unclear
+# stems (no librosa required). Without it the preview just runs
+# name-only and says so.
 # For L/R stereo pairs (combine before import) — pick one:
 #   brew install ffmpeg
 # ...or install the bundled fallback (the packaged .app uses this):
 python -m pip install imageio-ffmpeg
-# Optional, only for the experimental audio classifier:
+# Optional, only for the manual 'audio' option in the preview prompt:
 python -m pip install librosa
 ```
 Run the scripts with the venv active (`source venv/bin/activate` first),
@@ -213,10 +216,26 @@ Checked in this order per file (first hit wins):
      subfolder — a printed reverb in `TM vocals` still belongs in
      `SENT VFX`. Printed effects (`reverb.wav`, `B-Delay`) go to
      **SENT VFX** (Dec 2, per Josh).
-6. **Audio analysis** (only with `--audio-analysis`, only if librosa
-   is installed) — spectral heuristics guess kick/snare/cymbal/bass
-   for names like `boom`. Best-effort, threshold 0.70, never silent:
-   below threshold the file stays flagged.
+6. **Spectral analysis** (automatic, numpy only — no librosa) —
+   runs on unclear stems only: unmatched names, keyword ties, and
+   low-confidence defaults. A clear name always wins; audio can only
+   rescue an unmatched name or override a low-confidence default at
+   confidence ≥ 0.80, or break a tie at ≥ 0.70 (and only to a folder
+   that was already tied). Every audio-assisted row stays flagged
+   for review in the preview, and keeping one saves it to
+   `aliases.yaml`. Uncheck "Spectral analysis for unclear stems" in
+   the GUI (or `--no-spectral-analysis` on the CLI) to turn it off;
+   without numpy installed the preview runs name-only and says so.
+   The verdicts are written to `audio_analysis.json` next to the
+   stems and copied to `~/Downloads/pro-tools-session-prep/
+   audio_analysis.json`, where the SoundFlow v3 prep script reads
+   them. Thresholds are heuristics tuned on synthetic tones, not yet
+   measured against real stems — the snare/cymbal split is the
+   weakest rule.
+7. **Manual audio analysis** (only with `--audio-analysis`, only if
+   librosa is installed) — the older spectral stub, used by the
+   `audio` option in the CLI preview prompt. Best-effort, threshold
+   0.70, never silent: below threshold the file stays flagged.
 
 **Artist-specific odd names are NOT hardcoded as universal rules**
 (Dec 2, per Josh). In the Taco Miel project `dots` was a synth and
