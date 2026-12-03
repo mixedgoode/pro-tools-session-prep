@@ -22,6 +22,8 @@ REQUIREMENTS (same as the CLI — see README.md):
     mix template session open. The "Check Pro Tools connection" button
     tests this before you commit to a run.
   * ffmpeg on PATH for L/R stereo pairs (brew install ffmpeg).
+  * numpy (pip install numpy) for the automatic spectral analysis of
+    unclear stems — without it the preview just runs name-only.
 
 NOT TESTED LIVE: Pro Tools is not installed on the machine this was
 written on. The GUI has never been run against a live Pro Tools
@@ -104,8 +106,18 @@ def save_aliases(aliases: dict, path: Path) -> None:
 
 def preview_results(stems_dir: Path, cfg: prep_session.PrepConfig,
                     aliases: dict,
-                    use_audio_analysis: bool = False) -> list:
+                    use_audio_analysis: bool = False,
+                    use_spectral: bool = True) -> list:
     """Scan + match + detect L/R pairs. Same calls the CLI makes.
+
+    With use_spectral (default ON), the numpy spectral analyzer runs
+    automatically on the weak files only — unmatched, tied, or
+    low-confidence names. A clear name always wins; an audio verdict
+    can only rescue/override at >= 0.80 or break a tie at >= 0.70,
+    and the row stays flagged needs_review, so APPLY still waits for
+    an explicit confirm. The verdicts are also written to
+    audio_analysis.json (next to the stems + a copy for SoundFlow v3).
+    Without numpy the preview just runs name-only.
 
     With use_audio_analysis, unmatched/ambiguous files get one
     best-effort audio guess (the CLI's classify_by_audio): a confident
@@ -119,6 +131,8 @@ def preview_results(stems_dir: Path, cfg: prep_session.PrepConfig,
                                        use_audio_analysis=use_audio_analysis)
                for p in files]
     prep_session.detect_pairs(results)
+    prep_session.apply_spectral_analysis(results, cfg, Path(stems_dir),
+                                         enabled=use_spectral)
     if use_audio_analysis:
         for r in results:
             if r.status not in ("unmatched", "ambiguous"):
@@ -222,17 +236,31 @@ def skip_row(row: prep_session.MatchResult) -> None:
     row.reason = "skipped by user"
 
 
-def confirm_low_conf_defaults(results: list) -> int:
-    """Explicitly keep every low-confidence default. Returns how many
-    were confirmed. (The CLI makes you press Enter per file; the GUI
-    offers this one explicit button instead.)"""
+def confirm_low_conf_defaults(results: list, aliases: dict | None = None,
+                              aliases_path: Path | None = None
+                              ) -> tuple[int, int]:
+    """Explicitly keep every low-confidence default. Returns
+    (confirmed, saved_to_aliases). (The CLI makes you press Enter per
+    file; the GUI offers this one explicit button instead.)
+
+    Rows whose folder came from the spectral audio analysis are saved
+    to aliases.yaml when confirmed — the folder was earned by the
+    audio, not the name — exactly like the CLI does when you keep an
+    audio-suggested default."""
     n = 0
+    n_saved = 0
     for r in results:
         if r.needs_review:
             r.needs_review = False
             r.reason += " (kept by user in preview)"
+            if r.audio_suggested and aliases is not None \
+                    and aliases_path is not None:
+                aliases.setdefault("exact", {})[r.norm] = r.folder
+                n_saved += 1
             n += 1
-    return n
+    if n_saved:
+        save_aliases(aliases, aliases_path)
+    return n, n_saved
 
 
 def rows_resolved(results: list) -> bool:
@@ -345,6 +373,11 @@ class PrepApp:
             opts, text="Try audio analysis for unmatched names "
                        "(needs librosa, best-effort)",
             variable=self.audio_var).pack(side=tk.LEFT)
+        self.spectral_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            opts, text="Spectral analysis for unclear stems "
+                       "(numpy, automatic)",
+            variable=self.spectral_var).pack(side=tk.LEFT, padx=(12, 0))
         self.check_btn = ttk.Button(
             opts, text="Check Pro Tools connection",
             command=self._on_check_connection)
@@ -496,7 +529,8 @@ class PrepApp:
             with contextlib.redirect_stdout(buf):
                 self.results = preview_results(
                     stems_dir, self.cfg, self.aliases,
-                    use_audio_analysis=self.audio_var.get())
+                    use_audio_analysis=self.audio_var.get(),
+                    use_spectral=self.spectral_var.get())
         except Exception as exc:  # unreadable folder, bad config, …
             self._log(f"ERROR building preview: {exc!r}\n")
             self.status_var.set("Preview failed — see log.")
@@ -692,13 +726,17 @@ class PrepApp:
         self._update_apply_state()
 
     def _on_confirm_defaults(self) -> None:
-        n = confirm_low_conf_defaults(self.results)
+        n, n_saved = confirm_low_conf_defaults(
+            self.results, self.aliases, self.aliases_path)
         if n == 0:
             self._log("No low-confidence defaults to confirm.\n")
             return
         self._refresh_all_rows()
         self.counts_var.set(format_counts(self.results))
-        self._log(f"Confirmed {n} low-confidence default(s).\n")
+        msg = f"Confirmed {n} low-confidence default(s)."
+        if n_saved:
+            msg += f" {n_saved} audio-suggested folder(s) saved to aliases.yaml."
+        self._log(msg + "\n")
         self._update_apply_state()
 
     # -- apply state ---------------------------------------------------------
