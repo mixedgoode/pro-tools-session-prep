@@ -365,6 +365,62 @@ class PrepConfig:
                 "protools.launch_timeout_seconds must be at least "
                 f"1, got {timeout}")
         self.protools_launch_timeout = timeout
+        # Probe parallelism (feature 18, Dec 3, 2026): the preview
+        # was maxing out Josh's CPU — 8 parallel probes, each an
+        # ffmpeg run that could itself multithread, plus a second
+        # decode per file for the dual-mono residual check. Three
+        # knobs, all in config.yaml probe:
+        #   workers: how many files to probe at once. 4 leaves
+        #     headroom for Pro Tools' real-time audio engine on an
+        #     8-core Mac (8 workers pegged every core). Raise it
+        #     only when Pro Tools is closed.
+        #   ffmpeg_threads: `-threads` passed to every ffmpeg run
+        #     in the probe path (stream info, astats, residual).
+        #     The astats work is effectively single-threaded
+        #     (verified: identical times with and without
+        #     -threads 1), so 1 costs nothing and bounds the
+        #     worst case (MP3/FLAC decoders that do multithread).
+        #   direct_gate_db: identity-residual gate for the second
+        #     (direct residual) ffmpeg run. True dual-mono identity
+        #     readings cluster at the ~-70 dB print floor
+        #     (measured: -inf, -66.7, -69 dB), so -50 keeps ~17 dB
+        #     of margin; genuine stereo can read ~-30 dB by the
+        #     identities, so the old -30 gate wasted a decode on
+        #     those. Must stay negative.
+        probe_cfg = raw.get("probe", {})
+        try:
+            workers = int(probe_cfg.get("workers", 4))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "probe.workers must be a number, got "
+                f"{probe_cfg.get('workers')!r}") from exc
+        if workers < 1:
+            raise ValueError(
+                "probe.workers must be at least 1, "
+                f"got {workers}")
+        self.probe_workers = workers
+        try:
+            ff_threads = int(probe_cfg.get("ffmpeg_threads", 1))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "probe.ffmpeg_threads must be a number, got "
+                f"{probe_cfg.get('ffmpeg_threads')!r}") from exc
+        if ff_threads < 1:
+            raise ValueError(
+                "probe.ffmpeg_threads must be at least 1, "
+                f"got {ff_threads}")
+        self.probe_ffmpeg_threads = ff_threads
+        try:
+            gate = float(probe_cfg.get("direct_gate_db", -50))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "probe.direct_gate_db must be a number, got "
+                f"{probe_cfg.get('direct_gate_db')!r}") from exc
+        if gate >= 0:
+            raise ValueError(
+                "probe.direct_gate_db must be negative, "
+                f"got {gate}")
+        self.direct_gate_db = gate
         # Fake stereo (feature 17): Scott's Session Setup numbers
         # (config.default.json fake_stereo), reimplemented — see
         # dual_mono_assessment(). resid_db: residual at/below this
@@ -743,12 +799,15 @@ _LAYOUT_CHANNELS = {
 }
 
 
-def _probe_stream_info(path: Path, ffmpeg_cmd: str
+def _probe_stream_info(path: Path, ffmpeg_cmd: str,
+                       ffmpeg_threads: int = 1
                        ) -> tuple[int | None, int | None]:
     """(channels, sample_rate) from `ffmpeg -i` stderr. Returns
-    (None, None) when ffmpeg cannot read the file at all."""
+    (None, None) when ffmpeg cannot read the file at all.
+    ffmpeg_threads caps the decoder threads (see probe_audio)."""
     proc = subprocess.run(
-        [ffmpeg_cmd, "-hide_banner", "-i", str(path)],
+        [ffmpeg_cmd, "-threads", str(ffmpeg_threads),
+         "-hide_banner", "-i", str(path)],
         capture_output=True, text=True, timeout=60)
     err = proc.stderr or ""
     sr_m = re.search(r"(\d+)\s*Hz", err)
@@ -809,7 +868,9 @@ def _parse_astats(stderr: str) -> list[dict]:
     return [instances[i] for i in sorted(instances)]
 
 
-def probe_audio(path: Path, ffmpeg_cmd: str) -> dict | None:
+def probe_audio(path: Path, ffmpeg_cmd: str,
+                ffmpeg_threads: int = 1,
+                direct_gate_db: float = -50.0) -> dict | None:
     """Measure a file's channels: per-channel peak/RMS and, for
     stereo, how different the two channels are.
 
@@ -819,8 +880,19 @@ def probe_audio(path: Path, ffmpeg_cmd: str) -> dict | None:
     for minutes while the preview ran. astats measures the same
     quantities (peak and RMS per channel, plus the L-R difference
     and the (L+R)/2 signal for the dual-mono check) in a single
-    ffmpeg run. Returns None when the file cannot be read."""
-    channels, sr = _probe_stream_info(path, ffmpeg_cmd)
+    ffmpeg run. Returns None when the file cannot be read.
+
+    ffmpeg_threads is passed as `-threads` to every ffmpeg run
+    here (and to _probe_stream_info / _probe_residual_rms):
+    without it ffmpeg's decoders may use one thread per core, so
+    8 parallel probes could spawn 8x cores of threads and peg
+    the machine — and starve Pro Tools if it is open. The astats
+    work itself is effectively single-threaded (verified Dec 3,
+    2026: identical times with and without -threads 1), so the
+    cap costs nothing and bounds the worst case (e.g. MP3/FLAC
+    decoders that do multithread)."""
+    channels, sr = _probe_stream_info(path, ffmpeg_cmd,
+                                      ffmpeg_threads)
     if channels is None or sr is None:
         return None
     if channels == 2:
@@ -833,7 +905,8 @@ def probe_audio(path: Path, ffmpeg_cmd: str) -> dict | None:
     else:
         filt = "[0:a]astats=metadata=0:reset=0[st]"
         maps = ["[st]"]
-    cmd = [ffmpeg_cmd, "-v", "info", "-i", str(path),
+    cmd = [ffmpeg_cmd, "-threads", str(ffmpeg_threads),
+           "-v", "info", "-i", str(path),
            "-filter_complex", filt]
     for m in maps:
         cmd += ["-map", m]
@@ -885,21 +958,52 @@ def probe_audio(path: Path, ffmpeg_cmd: str) -> dict | None:
         # error floors the identity residual at ~-70 dB (verified
         # Dec 3, 2026: a -6 dB offset file measures -69 dB by the
         # identities but -91.7 dB sample-direct). So when the
-        # identity residual is plausibly dual-mono (< -30 dB — far
-        # below any real stereo image, which measures ~0 dB), one
-        # more ffmpeg run measures the residual DIRECTLY: pan
-        # L - g*R (g from the identities, accurate to ~1e-7) and
-        # astats its RMS. A direct RMS has no cancellation, so
-        # -80 dB (and below) is measurable. Genuine stereo skips
-        # the second run entirely (identity residual ~0 dB).
-        ident = _identity_residual(
-            ch_rms, diff_rms, sig_rms)
-        if ident is not None and ident[1] < -30:
-            g_fit, _resid_db = ident
-            direct = _probe_residual_rms(path, ffmpeg_cmd, g_fit)
-            if direct is not None:
-                result["resid_rms_direct"] = direct
-                result["gain_fit"] = g_fit
+        # identity residual is plausibly dual-mono, one more
+        # ffmpeg run measures the residual DIRECTLY: pan L - g*R
+        # (g from the identities, accurate to ~1e-7) and astats
+        # its RMS. A direct RMS has no cancellation, so -80 dB
+        # (and below) is measurable. Genuine stereo skips the
+        # second run entirely (identity residual ~0 dB, or the
+        # identities return None for anti-correlated channels).
+        #
+        # Two guards keep the second run from firing when it
+        # cannot change the decision:
+        #  1. The baseline identical test already fired
+        #     (diff_ratio < 0.02 and diff_peak_ratio < 0.05):
+        #     dual_mono_assessment returns "identical" before it
+        #     ever looks at the direct measurement, so the run is
+        #     pure waste — this covers every identical file (diff
+        #     ratio 0, identity residual -inf) and near-identical
+        #     ones. Before this guard, every centered stem (kick,
+        #     snare, bass, lead vocal — usually identical L/R)
+        #     paid for a pointless second full decode.
+        #  2. The gate is direct_gate_db (default -50 dB, config
+        #     probe.direct_gate_db), not -30 dB. True dual-mono
+        #     identity readings cluster at the ~-70 dB print
+        #     floor (measured Dec 3, 2026: -inf, -66.7, -69 dB),
+        #     so -50 keeps ~17 dB of margin above the worst
+        #     observed case; a genuine stereo file can read
+        #     ~-30 dB by the identities (measured: a mono source
+        #     with a whisper of stereo width reads -29.7 dB), so
+        #     the old -30 gate wasted a decode on those too. A
+        #     file in (-50, -30) skips the run with no decision
+        #     change: its true residual is far above -80 dB, so
+        #     the level-offset test could not fire anyway.
+        baseline_identical = (
+            result["diff_ratio"] is not None
+            and result["diff_ratio"] < DUAL_MONO_RATIO
+            and (result["diff_peak_ratio"] or 0)
+            < DUAL_MONO_PEAK_RATIO)
+        if not baseline_identical:
+            ident = _identity_residual(
+                ch_rms, diff_rms, sig_rms)
+            if ident is not None and ident[1] < direct_gate_db:
+                g_fit, _resid_db = ident
+                direct = _probe_residual_rms(
+                    path, ffmpeg_cmd, g_fit, ffmpeg_threads)
+                if direct is not None:
+                    result["resid_rms_direct"] = direct
+                    result["gain_fit"] = g_fit
     return result
 
 
@@ -931,14 +1035,17 @@ def _identity_residual(ch_rms: list[float], diff_rms: float,
 
 
 def _probe_residual_rms(path: Path, ffmpeg_cmd: str,
-                        gain: float) -> float | None:
+                        gain: float, ffmpeg_threads: int = 1
+                        ) -> float | None:
     """Direct RMS of (L - gain*R) for one stereo file, via a single
     ffmpeg run: pan the difference to mono, astats its RMS. No
     cancellation — this is the measurement the -80 dB test is
-    compared against. Returns None when ffmpeg fails."""
+    compared against. Returns None when ffmpeg fails.
+    ffmpeg_threads caps the decoder threads (see probe_audio)."""
     filt = (f"[0:a]pan=mono|c0=c0-{gain:.6f}*c1[res];"
             f"[res]astats=metadata=0:reset=0[rs]")
-    cmd = [ffmpeg_cmd, "-v", "info", "-i", str(path),
+    cmd = [ffmpeg_cmd, "-threads", str(ffmpeg_threads),
+           "-v", "info", "-i", str(path),
            "-filter_complex", filt, "-map", "[rs]",
            "-f", "null", "-"]
     try:
@@ -1266,12 +1373,20 @@ def analyze_items(items: list[ImportItem], cfg: PrepConfig,
         flag_duplicate_names(items)
         return
     # Probe in parallel: each probe is an ffmpeg subprocess (the
-    # Python thread just waits on it), so 8 at a time cuts a 39-stem
-    # folder from ~25s to ~5s. executor.map keeps the results in
-    # input order, so the decisions below are unchanged.
-    with ThreadPoolExecutor(max_workers=8) as ex:
+    # Python thread just waits on it), so several at a time cuts a
+    # 39-stem folder from ~25s to ~5s. executor.map keeps the
+    # results in input order, so the decisions below are unchanged.
+    # Worker count comes from config probe.workers (default 4):
+    # 8 workers pegged every core of Josh's Mac and starved Pro
+    # Tools — 4 leaves headroom for its real-time audio engine.
+    # Each ffmpeg run also gets -threads 1 (config
+    # probe.ffmpeg_threads) so one probe cannot itself fan out.
+    with ThreadPoolExecutor(max_workers=cfg.probe_workers) as ex:
         probes = list(ex.map(
-            lambda r: probe_audio(r.path, ffmpeg_cmd), items))
+            lambda r: probe_audio(
+                r.path, ffmpeg_cmd,
+                ffmpeg_threads=cfg.probe_ffmpeg_threads,
+                direct_gate_db=cfg.direct_gate_db), items))
     for r, probe in zip(items, probes):
         if probe is None:
             r.status = "problem"
@@ -2971,7 +3086,9 @@ def execute(items: list[ImportItem], cfg: PrepConfig,
                         print(f"ERROR: {exc}")
                         sys.exit(1)
                     reprobe = probe_audio(
-                        strip_dst, ffmpeg_cmd or "ffmpeg")
+                        strip_dst, ffmpeg_cmd or "ffmpeg",
+                        ffmpeg_threads=cfg.probe_ffmpeg_threads,
+                        direct_gate_db=cfg.direct_gate_db)
                     if reprobe is None or not any(
                             p >= SILENT_PEAK
                             for p in reprobe.get("ch_peak", [])):
