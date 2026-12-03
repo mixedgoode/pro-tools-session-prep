@@ -1068,16 +1068,21 @@ def _execute_import(units: list[tuple[MatchResult, Path]],
                 color_results[track_id] = (
                     f"NOT COLORED (no palette index for '{r.color}')")
                 continue
+            # NOTE (Dec 2 probe calibration): SetTrackColor's
+            # color_index is 1-based — sending 7 read back as
+            # palette[6], sending 8 read back as palette[7]; 0 is
+            # rejected ("color_index should be either -1, -2 or be
+            # in the range [1;69]"). So send idx+1.
             op = CId_SetTrackColor(track_ids=[track_id],
-                                   color_index=idx)
+                                   color_index=idx + 1)
             engine.client.run(op)
             done = getattr(op.response, "success_count", 0)
             color_results[track_id] = (
                 "color set" if done else "COLOR SET FAILED (success_count 0)")
             if done:
                 color_index_used[track_id] = idx
-                print(f"  color '{r.track_name}' -> index {idx} "
-                      f"({source})")
+                print(f"  color '{r.track_name}' -> palette index {idx} "
+                      f"(sent {idx + 1}; {source})")
 
         # --- Verification (read back from Pro Tools) ---
         print("\n--- VERIFICATION (read back from session) ---")
