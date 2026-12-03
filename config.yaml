@@ -44,6 +44,32 @@ pair_detection:
 protools:
   launch_timeout_seconds: 180
 
+# ---- Probe parallelism (preview speed vs CPU load) ----
+# Dec 3, 2026: the preview was maxing out Josh's CPU — 8 parallel
+# probes, each an ffmpeg run that could itself multithread, plus a
+# second decode per file for the dual-mono residual check. Three
+# knobs:
+#   workers: how many files to probe at once. 4 leaves headroom for
+#     Pro Tools' real-time audio engine on an 8-core Mac (8 workers
+#     pegged every core). Raise it only when Pro Tools is closed.
+#   ffmpeg_threads: `-threads` passed to every ffmpeg run in the
+#     probe path (stream info, astats, residual). The astats work
+#     is effectively single-threaded, so 1 costs nothing and bounds
+#     the worst case (MP3/FLAC decoders that do multithread).
+#   direct_gate_db: identity-residual gate for the second (direct
+#     residual) ffmpeg run. True dual-mono identity readings
+#     cluster at the ~-70 dB print floor (measured: -inf, -66.7,
+#     -69 dB), so -50 keeps ~17 dB of margin; genuine stereo can
+#     read ~-30 dB by the identities, so the old -30 gate wasted a
+#     decode on those. Files the baseline identical test already
+#     caught (diff ratio < 0.02, peak ratio < 0.05) skip the second
+#     run entirely — the direct measurement is never consulted for
+#     them, so it was pure waste (every centered stem paid for it).
+probe:
+  workers: 4
+  ffmpeg_threads: 1
+  direct_gate_db: -50
+
 # ---- Level warnings (preview notes only) ----
 # The probe already measures each file's per-channel peak (linear
 # 0..1). The loudest channel is compared with these thresholds and
