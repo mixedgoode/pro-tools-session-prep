@@ -265,6 +265,9 @@ joins no group. **Sends are left alone** (Dec 2, per Josh).
 
 1. **Probe first** (`probe_capabilities.py`): palette strings, color
    round-trip, insertion-point folder behavior. Record results here.
+   (Dec 2, 2026: palette entries are hex `'#AARRGGBB'` — color names
+   in config are now matched to the nearest palette hex by RGB
+   distance; insertion test FAILED, folder moves stay manual.)
 2. **Import call**: run `probe_capabilities.py --import-test` with a
    file at a different sample rate than the session and confirm the
    copy in the session's Audio Files folder is at the session rate
@@ -281,9 +284,12 @@ joins no group. **Sends are left alone** (Dec 2, per Josh).
    drag tracks into folders and set group membership. Not written yet
    — only build it if the manual steps prove annoying, since scripted
    dragging in Pro Tools is fragile.
-5. **Track.color format**: note what the probe reads back (name vs
-   hex) and adjust the verification comparison in `prep_session.py`
-   if needed.
+5. **Track.color format**: RESOLVED Dec 2, 2026 — Pro Tools reports
+   colors as hex `'#AARRGGBB'` (same format as the palette). The
+   verification step now compares the read-back hex against the hex
+   of the palette index that was set, not the color name (comparing
+   hex to a name always mismatched). The default new-track color is
+   `'#ff13355f'` (dark slate blue).
 6. **Keyword map**: add real filename examples from the next project
    if the Taco Miel keywords misfire anywhere.
 
