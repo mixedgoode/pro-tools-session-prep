@@ -60,7 +60,7 @@ fi
 source venv/bin/activate
 check_tk python "venv python"
 python -m pip install --upgrade pip
-python -m pip install py-ptsl==602.0.1 pyyaml py2app imageio-ffmpeg
+python -m pip install py-ptsl==602.0.1 pyyaml py2app imageio-ffmpeg numpy
 
 echo "Building the .app (this takes a minute)…"
 python setup.py py2app
