@@ -32,7 +32,12 @@ OPTIONS = {
     "packages": ["yaml", "ptsl", "imageio_ffmpeg"],
     "includes": ["ptsl.PTSL_pb2"],
     "plist": {
-        "CFBundleName": "Pro Tools Session Prep",
+        # NB: py2app names the bundle from CFBundleName, so keep this
+        # free of spaces — the workflow's .dmg step and the README
+        # both expect dist/ProToolsSessionPrep.app. (With spaces here
+        # the first CI build failed: the .app was built as
+        # "Pro Tools Session Prep.app" and hdiutil couldn't find it.)
+        "CFBundleName": "ProToolsSessionPrep",
         "CFBundleShortVersionString": "1.0.0",
         "CFBundleIdentifier": "com.mixedgoode.protoolssessionprep",
         "NSHighResolutionCapable": True,
