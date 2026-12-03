@@ -312,13 +312,14 @@ def main(argv: list[str] | None = None) -> int:
                     results["color"] = "FAIL"
 
                 # 5b. Output assignment test (only with --output-test).
-                # The bus NAME was rejected ("Signal path with ID
-                # 'DRUMS BUS' was not found"), so try the bus track's
-                # own id as the signalpath_id, and print the monitor
-                # output path to learn the id format. The probe pauses
-                # after a successful send so you can LOOK at the probe
-                # track's output selector in the Mix window before
-                # cleanup deletes it.
+                # Candidates, in order: (1) the signal-path id
+                # extracted from the template .ptx's I/O Setup
+                # section (path_ids.json — DRUMS BUS's value was
+                # cross-validated by two independent records in the
+                # file); (2) the bus track's own id; (3) the bus
+                # name. The probe pauses after a successful send so
+                # you can LOOK at the probe track's output selector
+                # in the Mix window before cleanup deletes it.
                 if args.output_test:
                     try:
                         mop = CId_GetMonitorOutputPath()
@@ -332,6 +333,18 @@ def main(argv: list[str] | None = None) -> int:
                         (t for t in tracks if t.name == args.output_test),
                         None)
                     candidates = []
+                    try:
+                        import json as _json, os as _os
+                        _p = _os.path.join(
+                            _os.path.dirname(__file__), "path_ids.json")
+                        with open(_p) as _f:
+                            _ids = _json.load(_f)
+                        if args.output_test in _ids:
+                            candidates.append(
+                                ("path id from template file",
+                                 _ids[args.output_test]))
+                    except Exception as exc:
+                        print(f"[5b] (no path_ids.json: {exc})")
                     if bus_track is not None:
                         candidates.append(("bus track id", bus_track.id))
                     candidates.append(("bus name (retest)",
