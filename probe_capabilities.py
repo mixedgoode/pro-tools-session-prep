@@ -141,7 +141,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[1] Connected: session '{session}', PTSL {version}")
             results["connect"] = f"PASS (PTSL {version})"
         except Exception as exc:
-            print(f"[1] FAIL — could not talk to Pro Tools: {exc!r}")
+            print(f"[1] FAIL — could not talk to Pro Tools: {_cmd_err(exc)}")
             print("    Is a session open? Is scripting enabled "
                   "(Setup > Preferences)? Studio/Ultimate only.")
             return 2
@@ -158,7 +158,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"      {i}: {entry!r}")
             results["palette"] = f"PASS ({len(palette)} entries)"
         except Exception as exc:
-            print(f"[2] FAIL — GetColorPalette: {exc!r}")
+            print(f"[2] FAIL — GetColorPalette: {_cmd_err(exc)}")
             results["palette"] = "FAIL"
 
         # 3. Track list.
@@ -172,9 +172,24 @@ def main(argv: list[str] | None = None) -> int:
                       f"color={t.color!r}")
             results["track_list"] = f"PASS ({len(tracks)} tracks)"
         except Exception as exc:
-            print(f"[3] FAIL — GetTrackList: {exc!r}")
+            print(f"[3] FAIL — GetTrackList: {_cmd_err(exc)}")
             results["track_list"] = "FAIL"
             return 3
+
+        # 3b. Best-effort cleanup of a stale probe track from an
+        # earlier run whose own cleanup failed (e.g. the Dec 2 run
+        # that left '__PTSL_PROBE__' behind). Never fails the run.
+        stale = find_tracks(engine, PROBE_NAME)
+        if stale:
+            try:
+                dop = CId_DeleteTracks(track_names=[PROBE_NAME])
+                engine.client.run(dop)
+                print(f"[3b] Stale probe track from an earlier run "
+                      f"deleted: {'yes' if not find_tracks(engine, PROBE_NAME) else 'NO — delete it by hand'}")
+            except Exception as exc:
+                print(f"[3b] Could not delete the stale probe track "
+                      f"({_cmd_err(exc)}) — delete '{PROBE_NAME}' by "
+                      f"hand before relying on steps 4–6.")
 
         # Anchor track for the insertion test: last track whose parent
         # folder is the target folder.
@@ -241,8 +256,12 @@ def main(argv: list[str] | None = None) -> int:
                               f"'{args.color}'.")
                         results["color"] = "SKIP (no palette entry)"
                     else:
+                        # Track NAMES, not ids: that is py-ptsl's own
+                        # convention (every wrapped track op passes
+                        # track_names), and the ids from track_list
+                        # are unverified as op arguments.
                         cop = CId_SetTrackColor(
-                            track_ids=[probe_id], color_index=idx)
+                            track_names=[PROBE_NAME], color_index=idx)
                         engine.client.run(cop)
                         back = find_tracks(engine, PROBE_NAME)[0]
                         print(f"[5] Set color index {idx} "
@@ -256,7 +275,7 @@ def main(argv: list[str] | None = None) -> int:
                             (args.color.lower(), palette[idx].lower())
                             else f"CHECK — read back {back.color!r}")
                 except Exception as exc:
-                    print(f"[5] FAIL — SetTrackColor: {exc!r}")
+                    print(f"[5] FAIL — SetTrackColor: {_cmd_err(exc)}")
                     results["color"] = "FAIL"
 
                 # 5b. Output assignment test (only with --output-test).
@@ -270,7 +289,7 @@ def main(argv: list[str] | None = None) -> int:
                 if args.output_test:
                     try:
                         oop = CId_SetTrackMainOutputAssignments(
-                            track_ids=[probe_id],
+                            track_names=[PROBE_NAME],
                             signalpath_ids=[args.output_test])
                         engine.client.run(oop)
                         print(f"[5b] SetTrackMainOutputAssignments sent: "
@@ -285,7 +304,7 @@ def main(argv: list[str] | None = None) -> int:
                             "SENT — visual check needed (see above)")
                     except Exception as exc:
                         print(f"[5b] FAIL — SetTrackMainOutputAssignments: "
-                              f"{exc!r}")
+                              f"{_cmd_err(exc)}")
                         results["output_test"] = "FAIL"
         except Exception as exc:
             print(f"[4] FAIL — probe track could not be created: "
@@ -307,7 +326,7 @@ def main(argv: list[str] | None = None) -> int:
                     print("[6] No probe track to delete.")
                     results["cleanup"] = "PASS (nothing to delete)"
             except Exception as exc:
-                print(f"[6] FAIL — DeleteTracks: {exc!r} — delete "
+                print(f"[6] FAIL — DeleteTracks: {_cmd_err(exc)} — delete "
                       f"'{PROBE_NAME}' by hand.")
                 results["cleanup"] = "FAIL"
 
@@ -373,7 +392,7 @@ def main(argv: list[str] | None = None) -> int:
                             else f"FAIL — copy rate(s) {sorted(srs)} "
                                  f"!= expected {expect}")
                 except Exception as exc:
-                    print(f"[7] FAIL — import test: {exc!r}")
+                    print(f"[7] FAIL — import test: {_cmd_err(exc)}")
                     results["import_test"] = "FAIL"
                 finally:
                     if new_name:
@@ -384,7 +403,7 @@ def main(argv: list[str] | None = None) -> int:
                             print(f"[7] Test track '{new_name}' deleted.")
                         except Exception as exc:
                             print(f"[7] Delete the test track '{new_name}' "
-                                  f"by hand: {exc!r}")
+                                  f"by hand: {_cmd_err(exc)}")
 
     print("\n--- PROBE SUMMARY ---")
     for key, value in results.items():
