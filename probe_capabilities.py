@@ -28,6 +28,16 @@ Use a file at a DIFFERENT sample rate than the session (e.g. a 44.1k
 stem into a 48k session) for the strongest check; --expect-sr N
 overrides the expected rate (default: the session's own rate).
 
+Optional step 5b (--output-test BUS): tries
+CId_SetTrackMainOutputAssignments on the probe track with
+signalpath_ids=[BUS] — testing whether the bus NAME works as the
+path id. There is no PTSL command to list signal paths, so if names
+don't work the ids are undiscoverable from the API and outputs stay
+manual. It pauses afterwards so you can look at the probe track's
+output selector in the Mix window before the probe track is deleted.
+If the output changed, prep_session.py can set every stem's output
+by bus name; if not, outputs stay manual.
+
 Nothing else is changed. If any step fails it is reported and the
 probe continues with the rest; the probe track is deleted in a
 finally block.
@@ -35,6 +45,7 @@ finally block.
 USAGE
   python3 probe_capabilities.py [--folder KICKS] [--color red]
   python3 probe_capabilities.py --import-test ~/stems/_KICK.wav
+  python3 probe_capabilities.py --output-test "DRUMS BUS"
 """
 
 from __future__ import annotations
@@ -53,6 +64,10 @@ class CId_GetColorPalette(Operation):
 
 
 class CId_SetTrackColor(Operation):
+    pass
+
+
+class CId_SetTrackMainOutputAssignments(Operation):
     pass
 
 
@@ -98,6 +113,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--expect-sr", type=int, default=None,
                     help="Expected sample rate of the imported copy "
                          "(default: the session's own rate)")
+    ap.add_argument("--output-test", default=None, metavar="BUS",
+                    help="Try assigning the probe track's output to "
+                         "this bus name (e.g. \"DRUMS BUS\") via "
+                         "SetTrackMainOutputAssignments, then pause so "
+                         "you can check the output selector in Pro "
+                         "Tools before the probe track is deleted")
     args = ap.parse_args(argv)
 
     results: dict[str, str] = {}
@@ -188,13 +209,11 @@ def main(argv: list[str] | None = None) -> int:
 
                 # 5. Color round-trip.
                 try:
-                    want = args.color.lower()
-                    idx = next(
-                        (i for i, e in enumerate(palette)
-                         if e.lower() == want),
-                        next((i for i, e in enumerate(palette)
-                              if want in e.lower()), None),
-                    )
+                    # Nearest-RGB match (same helper prep_session.py
+                    # uses — the palette entries are hex, so the old
+                    # name matching here never matched anything).
+                    from prep_session import match_color_to_palette
+                    idx = match_color_to_palette(args.color, palette)
                     if idx is None:
                         print(f"[5] SKIP — no palette entry for "
                               f"'{args.color}'.")
@@ -217,6 +236,35 @@ def main(argv: list[str] | None = None) -> int:
                 except Exception as exc:
                     print(f"[5] FAIL — SetTrackColor: {exc!r}")
                     results["color"] = "FAIL"
+
+                # 5b. Output assignment test (only with --output-test).
+                # Hypothesis: signalpath_ids accepts the bus NAME
+                # ("DRUMS BUS"). There is no PTSL command to list
+                # signal paths, so if names don't work the ids are
+                # undiscoverable from the API and outputs stay manual.
+                # The probe pauses afterwards so you can LOOK at the
+                # probe track's output selector in the Mix window
+                # before cleanup deletes it.
+                if args.output_test:
+                    try:
+                        oop = CId_SetTrackMainOutputAssignments(
+                            track_ids=[probe_id],
+                            signalpath_ids=[args.output_test])
+                        engine.client.run(oop)
+                        print(f"[5b] SetTrackMainOutputAssignments sent: "
+                              f"track '{PROBE_NAME}' -> "
+                              f"'{args.output_test}' (no error raised)")
+                        print(f"[5b] CHECK NOW in Pro Tools: the probe "
+                              f"track's output selector should read "
+                              f"'{args.output_test}'.")
+                        input("[5b] Press Enter after checking (the "
+                              "probe track is deleted next) ...")
+                        results["output_test"] = (
+                            "SENT — visual check needed (see above)")
+                    except Exception as exc:
+                        print(f"[5b] FAIL — SetTrackMainOutputAssignments: "
+                              f"{exc!r}")
+                        results["output_test"] = "FAIL"
         except Exception as exc:
             print(f"[4] FAIL — CreateNewTracks: {exc!r}")
             results["insertion"] = "FAIL"
