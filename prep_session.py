@@ -88,7 +88,6 @@ REQUIREMENTS
 from __future__ import annotations
 
 import argparse
-import array
 import datetime
 import json
 import math
@@ -99,7 +98,6 @@ import struct
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 import yaml
@@ -326,90 +324,110 @@ def _probe_stream_info(path: Path, ffmpeg_cmd: str
     return ch, sr
 
 
+def _db_to_linear(db: float) -> float:
+    """dBFS value from ffmpeg astats -> linear amplitude (0..1)."""
+    if db == float("-inf"):
+        return 0.0
+    return 10 ** (db / 20.0)
+
+
+def _parse_astats(stderr: str) -> list[dict]:
+    """Parse ffmpeg astats summaries from stderr into one dict per
+    astats instance (in filter order): {"channels": {n: {"peak":
+    float, "rms": float}}, "overall": {"peak": float, "rms": float}}
+    with linear (0..1) values. Returns [] when nothing parsed."""
+    instances: dict[int, dict] = {}
+    cur: dict | None = None
+    for line in stderr.splitlines():
+        m = re.match(r"\[Parsed_astats_(\d+) @ [^\]]+\] (.*)$", line)
+        if not m:
+            continue
+        idx = int(m.group(1))
+        rest = m.group(2).strip()
+        inst = instances.setdefault(idx, {"channels": {}, "overall": {}})
+        if rest.startswith("Channel:"):
+            try:
+                n = int(rest.split(":", 1)[1].strip())
+            except ValueError:
+                cur = None
+                continue
+            cur = inst["channels"].setdefault(n, {})
+            continue
+        if rest == "Overall":
+            cur = inst["overall"]
+            continue
+        m2 = re.match(r"(Peak level dB|RMS level dB):\s*"
+                      r"(-inf|[-+0-9.eE]+)$", rest)
+        if not m2 or cur is None:
+            continue
+        try:
+            value = _db_to_linear(float(m2.group(2)))
+        except ValueError:
+            continue
+        cur["peak" if m2.group(1).startswith("Peak") else "rms"] = value
+    return [instances[i] for i in sorted(instances)]
+
+
 def probe_audio(path: Path, ffmpeg_cmd: str) -> dict | None:
     """Measure a file's channels: per-channel peak/RMS and, for
     stereo, how different the two channels are.
 
-    Decodes the whole file to float32 with ffmpeg (any format ffmpeg
-    reads: WAV/AIFF/MP3) and streams the samples in chunks — no
-    numpy, stdlib only. Returns None when the file cannot be read.
-    """
+    Uses ffmpeg's astats filter (C code) instead of decoding to
+    floats and looping over every sample in Python — the old loop
+    took ~6s per 3-minute file, so a folder of stems froze the GUI
+    for minutes while the preview ran. astats measures the same
+    quantities (peak and RMS per channel, plus the L-R difference
+    and the (L+R)/2 signal for the dual-mono check) in a single
+    ffmpeg run. Returns None when the file cannot be read."""
     channels, sr = _probe_stream_info(path, ffmpeg_cmd)
     if channels is None or sr is None:
         return None
-    frame_bytes = 4 * channels
-    cmd = [ffmpeg_cmd, "-v", "error", "-i", str(path),
-           "-f", "f32le", "-"]
+    if channels == 2:
+        filt = ("[0:a]astats=metadata=0:reset=0[st];"
+                "[0:a]pan=mono|c0=c0-c1[diff];"
+                "[diff]astats=metadata=0:reset=0[df];"
+                "[0:a]pan=mono|c0=0.5*c0+0.5*c1[sig];"
+                "[sig]astats=metadata=0:reset=0[sg]")
+        maps = ["[st]", "[df]", "[sg]"]
+    else:
+        filt = "[0:a]astats=metadata=0:reset=0[st]"
+        maps = ["[st]"]
+    cmd = [ffmpeg_cmd, "-v", "info", "-i", str(path),
+           "-filter_complex", filt]
+    for m in maps:
+        cmd += ["-map", m]
+    cmd += ["-f", "null", "-"]
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE)
-    except (FileNotFoundError, OSError):
+        proc = subprocess.run(cmd, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.PIPE, text=True,
+                              errors="replace", timeout=120)
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
         return None
-    assert proc.stdout is not None
-    n_frames = 0
-    sumsq = [0.0] * channels
-    peak = [0.0] * channels
-    diff_sumsq = 0.0
-    sig_sumsq = 0.0
-    diff_peak = 0.0
-    leftover = b""
-    deadline = time.monotonic() + 600
-    try:
-        while True:
-            if time.monotonic() > deadline:
-                proc.kill()
-                return None
-            chunk = proc.stdout.read(1 << 18)
-            if not chunk:
-                break
-            data = leftover + chunk
-            usable = len(data) - (len(data) % frame_bytes)
-            leftover = data[usable:]
-            if usable == 0:
-                continue
-            a = array.array("f")
-            a.frombytes(data[:usable])
-            if sys.byteorder == "big":
-                a.byteswap()
-            n = len(a) // channels
-            n_frames += n
-            for i in range(n):
-                base = i * channels
-                for c in range(channels):
-                    v = a[base + c]
-                    av = abs(v)
-                    if av > peak[c]:
-                        peak[c] = av
-                    sumsq[c] += v * v
-                if channels == 2:
-                    lv, rv = a[base], a[base + 1]
-                    d = lv - rv
-                    diff_sumsq += d * d
-                    m = (lv + rv) * 0.5
-                    sig_sumsq += m * m
-                    ad = abs(d)
-                    if ad > diff_peak:
-                        diff_peak = ad
-    finally:
-        try:
-            proc.wait(timeout=10)
-        except Exception:
-            proc.kill()
-    if n_frames == 0:
+    if proc.returncode != 0:
         return None
-    rms = [math.sqrt(s / n_frames) for s in sumsq]
+    stats = _parse_astats(proc.stderr or "")
+    if not stats:
+        return None
+    main = stats[0]
+    if len(main["channels"]) != channels:
+        return None
+    ch_peak = [round(main["channels"][i + 1].get("peak", 0.0), 4)
+               for i in range(channels)]
+    ch_rms = [round(main["channels"][i + 1].get("rms", 0.0), 4)
+              for i in range(channels)]
     result: dict = {
         "channels": channels,
         "sample_rate": sr,
-        "ch_peak": [round(p, 4) for p in peak],
-        "ch_rms": [round(r, 4) for r in rms],
+        "ch_peak": ch_peak,
+        "ch_rms": ch_rms,
         "diff_ratio": None,
         "diff_peak_ratio": None,
     }
-    if channels == 2:
-        sig_rms = math.sqrt(sig_sumsq / n_frames)
-        diff_rms = math.sqrt(diff_sumsq / n_frames)
-        max_peak = max(peak) or 1.0
+    if channels == 2 and len(stats) >= 3:
+        diff_rms = stats[1]["overall"].get("rms", 0.0)
+        diff_peak = stats[1]["overall"].get("peak", 0.0)
+        sig_rms = stats[2]["overall"].get("rms", 0.0)
+        max_peak = max(ch_peak) or 1.0
         result["diff_ratio"] = (diff_rms / sig_rms) if sig_rms > 0 else 0.0
         result["diff_peak_ratio"] = diff_peak / max_peak
     return result
