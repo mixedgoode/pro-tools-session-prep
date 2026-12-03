@@ -46,8 +46,13 @@ WHAT IS VERIFIED (from py-ptsl 602.0.1 source, PTSL 2026 protobuf):
     ({track_ids, track_names, signalpath_ids}), but there is NO PTSL
     command to list existing signal paths, so the bus-path ids cannot
     be resolved from the API alone. This script does NOT call it.
-    (Once a track is inside a routing folder its output follows the
-    folder anyway, so this is moot if the folder move is done.)
+    (CORRECTED Dec 2, 2026: an earlier version of this docstring
+    claimed a track's output follows its folder automatically once
+    dragged in. Josh reported live that it does NOT — the stem
+    folders may be Basic folders, not Routing folders, and their
+    type was never verified. Until that is confirmed, the report
+    lists the output to set per track, and this command is worth
+    revisiting — see README TODO #3.)
 
 WHAT PTSL CANNOT DO (full 138-command enum checked Dec 2, 2026):
   * Move a track into a routing folder. No such command exists.
@@ -1054,10 +1059,16 @@ def _execute_import(units: list[tuple[MatchResult, Path]],
                 color_verdict = (f"color MISMATCH: expected '{expected}' "
                                  f"({expected_hex}), "
                                  f"session shows '{actual}'")
+            # The output a stem in this folder should feed (the
+            # folder's `output` in config.yaml). Routing does NOT
+            # follow folder membership automatically (confirmed live
+            # Dec 2, 2026), so the report names the bus to set.
+            _folder_cfg = cfg.folder(r.folder) or {}
+            bus = _folder_cfg.get("output", "?")
             folder_verdict = (
                 "folder: PENDING MANUAL STEP — PTSL cannot move tracks "
-                f"into folders; drag '{t.name}' into '{r.folder}' in the "
-                f"Edit window (its output then follows the folder)")
+                f"into folders; drag '{t.name}' into '{r.folder}' in "
+                f"the Edit window, then set its output to '{bus}'")
             print(f"  {t.name}: {color_verdict}; {folder_verdict}")
             report.append(f"{t.name} -> {r.folder}: {color_verdict}. "
                           f"{folder_verdict}.")
@@ -1084,7 +1095,10 @@ def _execute_import(units: list[tuple[MatchResult, Path]],
             t = final_by_id.get(track_id)
             if t is None:
                 continue
-            steps = [f"drag '{t.name}' into folder '{r.folder}'"]
+            _folder_cfg = cfg.folder(r.folder) or {}
+            _bus = _folder_cfg.get("output", "?")
+            steps = [f"drag '{t.name}' into folder '{r.folder}'",
+                     f"set output to '{_bus}'"]
             if r.group:
                 steps.append(f"add '{t.name}' to group '{r.group}'")
             report.append(f"  - {t.name}: {'; '.join(steps)}")
