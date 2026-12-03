@@ -701,13 +701,33 @@ def _ptsl_ops():
     class CId_GetColorPalette(Operation):
         pass
 
-    class CId_SetTrackColor(Operation):
+    class _TrackIdOrNameOp(Operation):
+        """Base for ops whose request has a track_ids/track_names pair.
+
+        The client serialises with always_print_fields_with_no_presence,
+        so whichever half we did NOT pass still arrives in the JSON as an
+        empty list — and Pro Tools 2026 rejects the request with
+        "Only one of 'track_ids' and 'track_names' must be defined".
+        Drop the empty half before sending.
+        """
+
+        def json_messup(self, in_json):
+            import json
+            d = json.loads(in_json)
+            if not d.get("track_ids"):
+                d.pop("track_ids", None)
+            if not d.get("track_names"):
+                d.pop("track_names", None)
+            return json.dumps(d)
+
+    class CId_SetTrackColor(_TrackIdOrNameOp):
         pass
 
-    # Defined for future use only. NOT called: there is no PTSL command
-    # to list existing signal paths, so the bus-path ids this command
-    # needs cannot be resolved from the API. See README.md TODO #2.
-    class CId_SetTrackMainOutputAssignments(Operation):
+    # The probe tests this live (probe_capabilities.py --output-test):
+    # if a bus NAME works as a signalpath_id, wire output-setting into
+    # _execute_import by bus name. (There is still no PTSL command to
+    # list signal paths, so ids cannot be resolved from the API.)
+    class CId_SetTrackMainOutputAssignments(_TrackIdOrNameOp):
         pass
 
     return CId_GetColorPalette, CId_SetTrackColor, \
