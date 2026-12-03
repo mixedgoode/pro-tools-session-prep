@@ -859,65 +859,77 @@ def _execute_import(units: list[tuple[ImportItem, Path]],
     shows as MISMATCH in the report — it is reported, never fixed
     silently.
     """
+    # NOTE: the import name is `ptsl`, not `pro_tools_session_lib`
+    # (the pip package is called py-ptsl, the module it installs is
+    # ptsl), and the engine is opened with the open_engine() context
+    # manager — py-ptsl 602.0.1 has no PTSLEngine class and no
+    # engine.connect(). The probe script (probe_capabilities.py)
+    # uses this exact pattern and it works against Pro Tools.
     try:
-        import pro_tools_session_lib as ptsl
-    except ImportError as exc:
+        from ptsl import open_engine
+        import ptsl.PTSL_pb2 as pt
+    except ImportError:
         print("ERROR: py-ptsl is not installed. Install with:")
-        print("  python3 -m pip install py-ptsl==602.0.1")
+        print("  ~/venv/bin/python -m pip install py-ptsl==602.0.1")
         sys.exit(1)
-    import pro_tools_session_lib as pt
 
     files = [str(f) for _, f in units]
     print(f"Connecting to Pro Tools and importing {len(files)} file(s) "
           f"with Copy + ConvertAudio...")
-    engine = ptsl.PTSLEngine()
+    session_name = ""
+    session_sr: int | None = None
+    session_dir: Path | None = None
+    imported_track_names: list[str] = []
     try:
-        engine.connect()
+        # open_engine connects and registers with Pro Tools right
+        # away (Client.__init__ is eager), so the whole `with`
+        # sits inside this try — a failure here means Pro Tools
+        # is not reachable, not a bad import call.
+        with open_engine(company_name="GoodePrep",
+                         application_name="prep_session.py") as engine:
+            session_name = engine.session_name()
+            print(f"Session: {session_name}")
+            try:
+                session_sr = int(engine.session_sample_rate())
+                print(f"Session sample rate: {session_sr} Hz")
+            except Exception:
+                print("Could not read session sample rate from Pro "
+                      "Tools — SRC verification will be skipped.")
+            try:
+                session_dir = Path(engine.session_path()).parent
+            except Exception:
+                pass
+            try:
+                engine.import_audio(
+                    files,
+                    audio_operations=pt.ConvertAudio,
+                    audio_destination=pt.MD_NewTrack,
+                    audio_location=pt.ML_SessionStart,
+                )
+            except Exception as exc:
+                print(f"ERROR importing audio: {exc}")
+                print("If Pro Tools showed a dialog (e.g. sample rate "
+                      "mismatch), the import may not have completed. "
+                      "Check the session before re-running.")
+                sys.exit(1)
+            imported = [r for r, _ in units]
+            # Map the new tracks back by name, so the report can list
+            # what was actually imported.
+            try:
+                for t in engine.track_list():
+                    if normalize(t.name) in {normalize(r.track_name)
+                                             for r in imported}:
+                        imported_track_names.append(t.name)
+            except Exception:
+                pass
     except Exception as exc:
         print(f"ERROR: could not connect to Pro Tools: {exc}")
         print("Is Pro Tools open with a session and scripting "
               "enabled? (Setup > Preferences > Collaboration, or "
               "Preferences > Operation > Scripting in 2026.x)")
+        print("The first time this app connects, Pro Tools asks you "
+              "to authorize it — allow 'GoodePrep / prep_session.py'.")
         sys.exit(1)
-    try:
-        session_name = engine.session_name()
-        print(f"Session: {session_name}")
-        session_sr: int | None = None
-        try:
-            session_sr = int(engine.session_sample_rate())
-            print(f"Session sample rate: {session_sr} Hz")
-        except Exception:
-            print("Could not read session sample rate from Pro Tools — "
-                  "SRC verification will be skipped.")
-        session_dir: Path | None = None
-        try:
-            session_dir = Path(engine.session_path()).parent
-        except Exception:
-            pass
-        engine.import_audio(
-            files,
-            audio_operations=pt.ConvertAudio,
-            audio_destination=pt.MD_NewTrack,
-            audio_location=pt.ML_SessionStart,
-        )
-    except Exception as exc:
-        print(f"ERROR importing audio: {exc}")
-        print("If Pro Tools showed a dialog (e.g. sample rate "
-              "mismatch), the import may not have completed. Check "
-              "the session before re-running.")
-        sys.exit(1)
-    imported = [r for r, _ in units]
-    # Map the new tracks back by name, so the report can list what
-    # was actually imported.
-    imported_track_names: list[str] = []
-    try:
-        engine.connect()
-        for t in engine.track_list():
-            if normalize(t.name) in {normalize(r.track_name)
-                                     for r in imported}:
-                imported_track_names.append(t.name)
-    except Exception:
-        pass
     # SRC verification against the Audio Files copies.
     audio_dir = (session_dir / "Audio Files") if session_dir else None
     lines: list[str] = []
