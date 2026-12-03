@@ -20,9 +20,11 @@ What it does:
      Tools template first — pick it from the dropdown (read from
      ~/Documents/Pro Tools/Session Templates; "JG Mix Template"
      by default, editable and remembered, so the app works with
-     any template) or type a name by hand. The import runs in a
-     background thread with a progress bar; the window stays
-     responsive.
+     any template) or type a name by hand. If Pro Tools is closed
+     when a new session is requested, the app opens it and waits
+     for it to become ready, then runs the whole setup itself.
+     The import runs in a background thread with a progress bar;
+     the window stays responsive.
   4. "Undo last import" deletes exactly the tracks from the latest
      import report, only in the matching session.
 
@@ -857,7 +859,9 @@ class PrepApp:
                          f"'{new_session['template_group']}')"
                          if new_session["template_group"] else "")
                       + f" in {location}, then import {count} "
-                      f"file(s) into it?")
+                      f"file(s) into it? If Pro Tools is closed, "
+                      f"the app opens it first (a cold launch can "
+                      f"take a couple of minutes).")
         else:
             detail = (f"Import {count} file(s) into the open Pro "
                       f"Tools session?")
