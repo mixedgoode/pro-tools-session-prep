@@ -332,23 +332,86 @@ def main(argv: list[str] | None = None) -> int:
                     bus_track = next(
                         (t for t in tracks if t.name == args.output_test),
                         None)
-                    candidates = []
+                    # 5b-a. Create a throwaway stereo bus and read back
+                    # the id format Pro Tools ACTUALLY uses. There is no
+                    # DeleteSignalPath command in PTSL, so the bus stays
+                    # in I/O Setup — delete '__PTSL_PATH__' by hand there
+                    # afterwards. If routing the probe track to this new
+                    # path SENDs, the mechanism works and the id format
+                    # above is ground truth for building the other ids.
+                    sent_via = None
                     try:
-                        import json as _json, os as _os
-                        _p = _os.path.join(
-                            _os.path.dirname(__file__), "path_ids.json")
-                        with open(_p) as _f:
-                            _ids = _json.load(_f)
-                        if args.output_test in _ids:
-                            candidates.append(
-                                ("path id from template file",
-                                 _ids[args.output_test]))
+                        from ptsl.ops import Operation as _Op
+
+                        class CId_CreateSignalPath(_Op):
+                            pass
+
+                        csp = CId_CreateSignalPath(
+                            signalpath_name="__PTSL_PATH__",
+                            signalpath_type=pt.SignalPathType.SPType_Bus,
+                            signalpath_format=pt.StemFormat.SFormat_Stereo)
+                        engine.client.run(csp)
+                        info = csp.response.signalpath_info
+                        print(f"[5b] Created test bus: "
+                              f"id={info.id!r} name={info.name!r} "
+                              f"type={info.type} format={info.format}")
+                        try:
+                            oop = CId_SetTrackMainOutputAssignments(
+                                track_names=[PROBE_NAME],
+                                signalpath_ids=[info.id])
+                            engine.client.run(oop)
+                            print(f"[5b] SENT probe track to the new "
+                                  f"test bus — CHECK NOW in Pro Tools: "
+                                  f"the probe track's output selector "
+                                  f"should read '{info.name}'.")
+                            input("[5b] Press Enter after checking (the "
+                                  "probe track is deleted next) ...")
+                            sent_via = "newly created path (format learned)"
+                        except Exception as exc:
+                            print(f"[5b] FAIL routing to new path "
+                                  f"{info.id!r}: {_cmd_err(exc)}")
                     except Exception as exc:
-                        print(f"[5b] (no path_ids.json: {exc})")
-                    if bus_track is not None:
-                        candidates.append(("bus track id", bus_track.id))
-                    candidates.append(("bus name (retest)",
-                                        args.output_test))
+                        print(f"[5b] CreateSignalPath failed: "
+                              f"{_cmd_err(exc)}")
+                    candidates = []
+                    if not sent_via:
+                        try:
+                            import json as _json, os as _os
+                            _p = _os.path.join(
+                                _os.path.dirname(__file__), "path_ids.json")
+                            with open(_p) as _f:
+                                _ids = _json.load(_f)
+                            if args.output_test in _ids:
+                                # The .ptx id as a GUID was rejected live
+                                # Dec 2, so try the same 8 bytes in other
+                                # string forms.
+                                raw = _ids[args.output_test]
+                                g = raw.strip("{}").split("-")
+                                def _rev(h):
+                                    b = bytes.fromhex(h)
+                                    return b[::-1].hex()
+                                candidates += [
+                                    ("path id from template file (GUID)",
+                                     raw),
+                                    ("path id, no braces",
+                                     "-".join(g)),
+                                    ("path id, zeroed 2nd group",
+                                     "{%s-00000000-%s-%s}"
+                                     % (g[0], g[2], g[3])),
+                                    ("path id, bare groups",
+                                     "%s-%s" % (g[2], g[3])),
+                                    ("path id, raw hex",
+                                     g[2] + g[3]),
+                                    ("path id, groups byte-reversed",
+                                     "{00000000-2a000000-%s-%s}"
+                                     % (_rev(g[2]), _rev(g[3]))),
+                                ]
+                        except Exception as exc:
+                            print(f"[5b] (no path_ids.json: {exc})")
+                        if bus_track is not None:
+                            candidates.append(("bus track id", bus_track.id))
+                        candidates.append(("bus name (retest)",
+                                            args.output_test))
                     for label, cand in candidates:
                         try:
                             oop = CId_SetTrackMainOutputAssignments(
@@ -361,14 +424,13 @@ def main(argv: list[str] | None = None) -> int:
                                   f"'{args.output_test}'.")
                             input("[5b] Press Enter after checking (the "
                                   "probe track is deleted next) ...")
-                            results["output_test"] = (
-                                f"SENT via {label}")
+                            sent_via = label
                             break
                         except Exception as exc:
                             print(f"[5b] FAIL with {label} {cand!r}: "
                                   f"{_cmd_err(exc)}")
-                    else:
-                        results["output_test"] = "FAIL"
+                    results["output_test"] = (
+                        f"SENT via {sent_via}" if sent_via else "FAIL")
         except Exception as exc:
             print(f"[4] FAIL — probe track could not be created: "
                   f"{_cmd_err(exc)}")
