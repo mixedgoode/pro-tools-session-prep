@@ -13,7 +13,11 @@ What it does:
      Level warnings (clipped / very quiet / silent) show in the
      notes column — warnings only. "Check against open session"
      marks tracks that already exist in the open session (warning
-     only, never auto-skips).
+     only, never auto-skips). Double-click a row's Track cell to
+     rename it, or its Action cell to change its kind (stem / mono
+     / stereo / reference); the "Post-import jobs" checkboxes
+     (strip silence, batch fades) are OFF by default and the
+     preview lists any job that will run.
   3. APPLY imports the confirmed files into the open Pro Tools
      session (Copy + ConvertAudio, session rate) — nothing imports
      before APPLY. Optionally creates a fresh session from a Pro
@@ -135,6 +139,12 @@ class PrepApp:
         self._active_tasks = 0
         self._importing = False
         self._session_name_edited = False
+        # Track names from the last "Check against open session"
+        # (feature 7) — kept so a rename/kind edit can re-run the
+        # already-in-session check without reconnecting (feature 15).
+        self._session_tracks: list[str] = []
+        # Post-import job toggles (feature 16): all OFF by default.
+        self.job_vars: dict[str, tk.BooleanVar] = {}
         # Session templates found on disk (feature 12) — filled by
         # _load_templates() during _build_ui.
         self._templates: list[tuple[str, str]] = []
@@ -256,6 +266,27 @@ class PrepApp:
             self.template_refresh_btn]
         self._on_new_session_toggle()
 
+        # Post-import jobs (feature 16): opt-in toggles, ALL OFF by
+        # default. Strip silence runs on the prepared copies before
+        # import; batch fades runs on the new tracks after import.
+        # Duplicate playlists / inputs-to-no-input / insert-a-plugin
+        # are NOT here — py-ptsl has no op for any of them (see
+        # README.md "Post-import jobs").
+        jobs_frame = ttk.LabelFrame(
+            main, text="Post-import jobs (opt-in — all off by default)")
+        jobs_frame.pack(fill=tk.X, **pad)
+        for key, label in (
+                ("strip_silence",
+                 "Strip silence (ffmpeg, on the prepared copies "
+                 "before import — never the originals)"),
+                ("batch_fades",
+                 "Batch fades (PTSL, on the new tracks after import)")):
+            var = tk.BooleanVar(value=False)
+            self.job_vars[key] = var
+            ttk.Checkbutton(jobs_frame, text=label, variable=var,
+                            command=self._update_detail).pack(
+                                anchor=tk.W, padx=6, pady=1)
+
         columns = ("file", "track", "action", "rate", "notes")
         self.tree = ttk.Treeview(main, columns=columns,
                                  show="headings", height=18)
@@ -273,6 +304,26 @@ class PrepApp:
         self.tree.tag_configure("problem", foreground="red")
         self.tree.tag_configure("skipped", foreground="gray")
         self.tree.tag_configure("insession", foreground="#cc7a00")
+        # Per-file overrides (feature 15): double-click the Track
+        # column to rename, the Action column to change the kind.
+        self.tree.bind("<Double-1>", self._on_tree_double_click)
+
+        edit_bar = ttk.Frame(main)
+        edit_bar.pack(fill=tk.X, **pad)
+        ttk.Label(edit_bar,
+                  text="Selected row:").pack(side=tk.LEFT)
+        ttk.Button(edit_bar, text="Rename…",
+                   command=self._on_rename_selected).pack(
+                       side=tk.LEFT, padx=4)
+        ttk.Button(edit_bar, text="Set kind…",
+                   command=self._on_kind_selected).pack(
+                       side=tk.LEFT, padx=4)
+        ttk.Label(edit_bar,
+                  text="Kinds: stem (auto) / mono / stereo / "
+                       "reference. Reference appends ' ref' to the "
+                       "name when it has no ref token, so the "
+                       "SoundFlow REF move catches it.",
+                  foreground="gray").pack(side=tk.LEFT, padx=8)
 
         problem_bar = ttk.Frame(main)
         problem_bar.pack(fill=tk.X, **pad)
@@ -579,6 +630,14 @@ class PrepApp:
                 f"{problems} problem(s). {ff}. "
                 f"Files convert to the session sample rate on "
                 f"import (Pro Tools ConvertAudio).")
+        overrides = sum(1 for r in self.items
+                        if r.kind_override
+                        or r.track_name != r.original_track_name)
+        if overrides:
+            text += (f" {overrides} row(s) edited "
+                     f"(rename / kind override).")
+        jobs_on = ps.jobs_summary(self._current_jobs())
+        text += f" Post-import jobs: {jobs_on}."
         if in_session:
             text += (f" {in_session} track(s) already in the open "
                      f"session (orange) — check before re-importing.")
@@ -642,6 +701,109 @@ class PrepApp:
         self._update_detail()
         self._refresh_apply_state()
 
+    # -- per-file overrides: rename + kind (feature 15) ----------------------
+
+    def _selected_item(self) -> ps.ImportItem | None:
+        selected = self.tree.selection()
+        if not selected:
+            return None
+        by_path = {str(r.path): r for r in self.items}
+        return by_path.get(selected[0])
+
+    def _after_edit(self) -> None:
+        """After any rename/kind edit: re-run the name checks
+        (duplicate flag + already-in-session, from the last check's
+        track list) and refresh the preview + APPLY state. Edited
+        names must pass the same checks as probed ones, before
+        APPLY — never after."""
+        ps.recheck_names(
+            self.items,
+            self._session_tracks if self._session_tracks else None)
+        self._populate_tree()
+        self._update_detail()
+        self._refresh_apply_state()
+
+    def _on_tree_double_click(self, event) -> None:
+        row = self.tree.identify_row(event.y)
+        if not row:
+            return
+        self.tree.selection_set(row)
+        column = self.tree.identify_column(event.x)
+        if column == "#2":  # Track column
+            self._on_rename_selected()
+        elif column == "#3":  # Action column
+            self._on_kind_selected()
+
+    def _on_rename_selected(self) -> None:
+        item = self._selected_item()
+        if item is None:
+            messagebox.showinfo("Nothing selected",
+                                "Select a preview row first.")
+            return
+        from tkinter import simpledialog
+        new_name = simpledialog.askstring(
+            "Rename track",
+            f"New track name for {item.rel_path or item.path.name}:",
+            initialvalue=item.track_name, parent=self.root)
+        if new_name is None:
+            return
+        new_name = new_name.strip()
+        if not new_name or new_name == item.track_name:
+            return
+        ps.apply_item_override(item, self.items, new_name=new_name)
+        self._after_edit()
+
+    def _on_kind_selected(self) -> None:
+        item = self._selected_item()
+        if item is None:
+            messagebox.showinfo("Nothing selected",
+                                "Select a preview row first.")
+            return
+        # Small chooser dialog (a Combobox, not free text — the
+        # kind must be one of the four valid values).
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Set kind")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        ttk.Label(dialog,
+                  text=f"Kind for '{item.track_name}':").pack(
+                      padx=12, pady=8)
+        combo = ttk.Combobox(
+            dialog, values=list(ps.VALID_KINDS), state="readonly",
+            width=14)
+        combo.set(item.kind_override or "stem")
+        combo.pack(padx=12, pady=4)
+        ttk.Label(dialog,
+                  text="stem = probe's decision (auto)\n"
+                       "mono = force one mono track\n"
+                       "stereo = force stereo, as-is\n"
+                       "reference = reference mix (name gets a "
+                       "' ref' marker if it has none)",
+                  justify=tk.LEFT, foreground="gray").pack(
+                      padx=12, pady=4)
+        result: dict[str, str | None] = {"kind": None}
+
+        def _ok() -> None:
+            result["kind"] = combo.get()
+            dialog.destroy()
+
+        ttk.Button(dialog, text="OK", command=_ok).pack(
+            side=tk.LEFT, padx=12, pady=8)
+        ttk.Button(dialog, text="Cancel",
+                   command=dialog.destroy).pack(
+                       side=tk.RIGHT, padx=12, pady=8)
+        self.root.wait_window(dialog)
+        if result["kind"] is None:
+            return
+        ps.apply_item_override(item, self.items,
+                               kind=result["kind"], cfg=self.cfg)
+        self._after_edit()
+
+    def _current_jobs(self) -> dict[str, bool]:
+        """Post-import job toggles as a jobs dict (feature 16)."""
+        return {key: bool(var.get())
+                for key, var in self.job_vars.items()}
+
     # -- already-in-session check (feature 7) ---------------------------------
 
     def _on_check_session(self) -> None:
@@ -663,8 +825,10 @@ class PrepApp:
                 return
             flagged = ps.mark_already_in_session(self.items,
                                                  tracks or [])
+            # Keep the track list so later rename/kind edits can
+            # re-run the check without reconnecting (feature 15).
             self._task_queue.put(("session_check_done", session_name,
-                                  flagged))
+                                  flagged, list(tracks or [])))
         except BaseException:
             # BaseException (not just Exception): a worker thread
             # dying silently would leave the window stuck on
@@ -757,7 +921,8 @@ class PrepApp:
             self._refresh_apply_state()
             messagebox.showerror("Import failed", text)
         elif kind == "session_check_done":
-            _kind, session_name, flagged = msg
+            _kind, session_name, flagged, tracks = msg
+            self._session_tracks = tracks
             self.progress_label.config(text="")
             self._populate_tree()
             self._update_detail()
@@ -865,6 +1030,16 @@ class PrepApp:
         else:
             detail = (f"Import {count} file(s) into the open Pro "
                       f"Tools session?")
+        jobs_on = ps.jobs_summary(self._current_jobs())
+        if jobs_on != "none":
+            detail += (f"\n\nPost-import jobs: {jobs_on}."
+                       + (" Strip silence runs on the prepared "
+                          "copies before import (never the "
+                          "originals)." if self.job_vars[
+                              "strip_silence"].get() else "")
+                       + (" Batch fades runs on the new tracks "
+                          "after import." if self.job_vars[
+                              "batch_fades"].get() else ""))
         confirm = messagebox.askokcancel(
             "Import into Pro Tools",
             detail + "\n\nFiles are imported with Copy + "
@@ -881,12 +1056,13 @@ class PrepApp:
         self.progress_label.config(text="Starting import…")
         items = list(self.items)
         cfg = self.cfg
+        jobs = self._current_jobs()
         self._start_task()
         threading.Thread(
             target=self._import_worker,
-            args=(items, cfg, new_session), daemon=True).start()
+            args=(items, cfg, new_session, jobs), daemon=True).start()
 
-    def _import_worker(self, items, cfg, new_session) -> None:
+    def _import_worker(self, items, cfg, new_session, jobs=None) -> None:
         """Runs in a background thread: never touches widgets, only
         puts messages on the queue (progress callback -> queue)."""
         try:
@@ -898,7 +1074,7 @@ class PrepApp:
 
             result = ps.execute(items, cfg, ffmpeg_cmd,
                                 progress=progress,
-                                new_session=new_session)
+                                new_session=new_session, jobs=jobs)
             self._task_queue.put(("import_done", result))
         except SystemExit as exc:
             # ps.execute exits (non-zero) on hard failures — surface
