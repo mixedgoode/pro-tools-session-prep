@@ -111,9 +111,11 @@ end
 -- Find an open context/popup menu. Context menus are direct children
 -- of the app element (role AXMenu); the menu bar is AXMenuBar, not
 -- AXMenu — so a direct-children check is both correct and CHEAP.
--- (The first version did a full recursive tree walk on every poll
--- while waiting, which in a 130-track session blew past the `hs -c`
--- reply timeout. Never walk the whole tree to find a menu.)
+-- (An earlier version did a recursive tree walk on every poll while
+-- waiting, which in a 130-track session blew past the `hs -c` reply
+-- timeout twice. Never walk the tree to find a menu: if the menu is
+-- not a direct child, diagClick() below will show where it actually
+-- appears, and the lookup gets adapted from evidence, not guesses.)
 local function findOpenMenu(ax)
     local ok, children = pcall(function()
         return ax:attributeValue("AXChildren")
@@ -123,29 +125,7 @@ local function findOpenMenu(ax)
             if attr(child, "AXRole") == "AXMenu" then return child end
         end
     end
-    -- Fallback: one bounded recursive search (depth <= 3), skipping
-    -- anything under AXMenuBar.
-    local found = nil
-    local function search(el, inMenuBar, depth)
-        if found or not el or depth > 3 then return end
-        local role = attr(el, "AXRole")
-        if role == "AXMenuBar" then inMenuBar = true end
-        if role == "AXMenu" and not inMenuBar then
-            found = el
-            return
-        end
-        local ok2, kids = pcall(function()
-            return el:attributeValue("AXChildren")
-        end)
-        if ok2 and kids then
-            for _, child in ipairs(kids) do
-                search(child, inMenuBar, depth + 1)
-                if found then return end
-            end
-        end
-    end
-    search(ax, false, 0)
-    return found
+    return nil
 end
 
 local function menuItems(menu)
@@ -406,6 +386,62 @@ function goode.setOutput(trackNames, busName, format)
     sleep(0.5)
     return "OK: set output to '" .. busName .. "' for " .. #trackNames ..
         " track(s)"
+end
+
+--- Surgical probe for the open-menu question. Does ONLY: find the
+--- first audio track, right-click its nameplate, wait 1s, then list
+--- the app element's DIRECT children (role / title). No recursion, no
+--- polling — it cannot time out. If a context menu opened, it shows
+--- here (or its absence proves the click itself missed / no menu
+--- opened, which is a different fix). Run via:
+---   hs -c 'dofile(".../hammerspoon_move.lua"); print(goode.diagClick())'
+function goode.diagClick()
+    local lines = {}
+    local function add(s) lines[#lines + 1] = s end
+    local ax, err = axApp()
+    if not ax then return "ERROR: " .. err end
+    local app = ptApp()
+    app:activate()
+    sleep(0.5)
+    hs.eventtap.keyStroke({}, "escape")
+    sleep(0.3)
+    local win = findWindow(ax, "Edit:")
+    if not win then return "ERROR: no Edit window found." end
+    pcall(function() win:performAction("AXRaise") end)
+    sleep(0.3)
+    local firstGroup = nil
+    walk(win, function(el)
+        if attr(el, "AXRole") == "AXGroup"
+            and titleOf(el):find(" %- Audio Track") then
+            firstGroup = el
+            return true
+        end
+        return false
+    end)
+    if not firstGroup then
+        return "ERROR: no 'Audio Track' group found in Edit window."
+    end
+    add("TRACK: " .. titleOf(firstGroup))
+    local target, how = rightClickTarget(firstGroup, titleOf(firstGroup))
+    local pt = center(target)
+    if not pt then return "ERROR: no position for right-click target." end
+    add(string.format("RIGHT-CLICK: %s at x=%.0f y=%.0f", how, pt.x, pt.y))
+    hs.eventtap.rightClick(pt)
+    sleep(1.0)
+    add("APP DIRECT CHILDREN after right-click:")
+    local ok, children = pcall(function()
+        return ax:attributeValue("AXChildren")
+    end)
+    if ok and children then
+        for _, child in ipairs(children) do
+            add("  [" .. (attr(child, "AXRole") or "?") .. "] " ..
+                titleOf(child))
+        end
+    else
+        add("  (could not read app children)")
+    end
+    hs.eventtap.keyStroke({}, "escape")
+    return table.concat(lines, "\n")
 end
 
 --- Diagnose: dump what Accessibility actually sees, so the selectors
