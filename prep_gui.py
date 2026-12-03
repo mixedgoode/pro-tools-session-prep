@@ -204,9 +204,9 @@ class PrepApp:
             sr = (f"{r.sample_rate // 1000}k" if r.sample_rate
                   else ("-" if self.ffmpeg_src != "missing"
                       else "ffmpeg missing"))
-            self.tree.insert("", tk.END, iid=r.path.name, values=(
-                r.path.name, r.track_name, r.action, sr, r.reason),
-                tags=(tag,))
+            self.tree.insert("", tk.END, iid=str(r.path), values=(
+                r.rel_path or r.path.name, r.track_name, r.action,
+                sr, r.reason), tags=(tag,))
 
     def _refresh_row(self, r: ps.ImportItem) -> None:
         tag = ("problem" if r.status == "problem"
@@ -214,9 +214,9 @@ class PrepApp:
         sr = (f"{r.sample_rate // 1000}k" if r.sample_rate
               else ("-" if self.ffmpeg_src != "missing"
                   else "ffmpeg missing"))
-        self.tree.item(r.path.name, values=(
-            r.path.name, r.track_name, r.action, sr, r.reason),
-            tags=(tag,))
+        self.tree.item(str(r.path), values=(
+            r.rel_path or r.path.name, r.track_name, r.action, sr,
+            r.reason), tags=(tag,))
 
     def _update_detail(self) -> None:
         if not self.items:
@@ -259,7 +259,7 @@ class PrepApp:
             messagebox.showinfo("Nothing selected",
                                 "Select a problem row first.")
             return
-        by_name = {r.path.name: r for r in self.items}
+        by_name = {str(r.path): r for r in self.items}
         changed = False
         for iid in selected:
             r = by_name.get(iid)
@@ -280,7 +280,7 @@ class PrepApp:
                 if r.pair_with:
                     partner = next(
                         (x for x in self.items
-                         if x.path.name == r.pair_with), None)
+                         if str(x.path) == r.pair_with), None)
                     for s in (r, partner):
                         if s is not None:
                             s.pair_with = None
