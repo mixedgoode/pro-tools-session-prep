@@ -7,9 +7,9 @@ which runs:  python setup.py py2app
 Output: dist/ProToolsSessionPrep.app — double-click to run.
 
 Bundled: prep_gui.py + prep_session.py (imported by the GUI) with
-py-ptsl and PyYAML from the venv. config.yaml / aliases.yaml are
-included as data files; on first launch inside the .app the GUI copies
-them to ~/Library/Application Support/ProToolsSessionPrep so they stay
+py-ptsl and PyYAML from the venv. config.yaml is included as a data
+file; on first launch inside the .app the GUI copies it to
+~/Library/Application Support/ProToolsSessionPrep so it stays
 writable (see prep_gui.resolve_data_dir).
 
 ffmpeg IS bundled now: the `imageio-ffmpeg` package ships a static
@@ -22,19 +22,17 @@ that bundled binary otherwise — no separate ffmpeg install needed.
 from setuptools import setup
 
 APP = ["prep_gui.py"]
-DATA_FILES = [("", ["config.yaml", "aliases.yaml"])]
+DATA_FILES = [("", ["config.yaml"])]
 OPTIONS = {
     # py-ptsl is imported lazily inside functions, so list it explicitly
     # — static analysis alone might miss it. imageio_ffmpeg is also
     # imported lazily (inside resolve_ffmpeg) and ships the ffmpeg
     # binary as package data, so it must be listed as a package for
     # py2app to copy the whole thing (binary included) into the .app.
-    # numpy is the same story for the spectral analyzer (analyze_stems
-    # imports it at module level), and analyze_stems itself is listed
-    # explicitly so the .app always bundles it even though
-    # prep_session.py imports it at top level.
-    "packages": ["yaml", "ptsl", "imageio_ffmpeg", "numpy"],
-    "includes": ["ptsl.PTSL_pb2", "analyze_stems"],
+    # (numpy was removed Dec 3, 2026 with the spectral analyzer —
+    # the app no longer needs it.)
+    "packages": ["yaml", "ptsl", "imageio_ffmpeg"],
+    "includes": ["ptsl.PTSL_pb2"],
     "plist": {
         # NB: py2app names the bundle from CFBundleName, so keep this
         # free of spaces — the workflow's .dmg step and the README
