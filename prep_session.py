@@ -2,7 +2,7 @@
 """
 prep_session.py — Pro Tools session prep for Josh's mix template.
 
-Does exactly four things, and nothing else:
+Core job (unchanged since Dec 3, 2026):
 
   1. IMPORT stems into the open Pro Tools session with Pro Tools'
      own Import Audio — Copy (never Add/link), converted to the
@@ -19,6 +19,33 @@ Does exactly four things, and nothing else:
      stereo track with the same audio on both sides. A stereo file
      with signal on only one channel is likewise reduced to mono.
   4. SAMPLE-RATE CONVERSION to the session rate (see below).
+
+Plus, added Dec 3, 2026 (all optional, none change the core job):
+
+  5. ZIP INPUT — a .zip of stems is extracted (stdlib zipfile) and
+     scanned like a folder, so WeTransfer/Dropbox/Drive deliveries
+     skip the manual unzip step.
+  6. LEVEL WARNINGS in the preview — clipped / very quiet / silent
+     stems are flagged from the probe's peak measurements (warnings
+     only, never blocking, thresholds in config.yaml).
+  7. ALREADY-IN-SESSION check (opt-in) — compares preview track
+     names with the open session's tracks and warns about
+     duplicates before import. Never auto-skips anything.
+  8. UNDO LAST IMPORT — reads the latest import report and deletes
+     exactly the tracks it lists, only in the matching session.
+  9. REMEMBERED SETTINGS — last stems folder, template name/group,
+     and session location persist in ~/.goode_prep_settings.json.
+ 10. NEW SESSION FROM TEMPLATE — create a fresh session from a
+     named Pro Tools template (default "JG Mix Template") and
+     import the stems into it, on one engine connection. The app
+     never assumes anything about the template's contents — it only
+     needs the template's NAME, so any user can point it at their
+     own template and Josh can restructure his without breaking
+     the app.
+ 11. PROGRESS CALLBACK on execute() — import runs in chunks of 5
+     files per import_audio call, reporting progress per file
+     (prepare) and per chunk (import), with partial-success
+     reporting if a chunk fails.
 
 It does NOT classify, route, color, or move tracks — the SoundFlow
 script owns folder filing, routing, and coloring now. It does NOT
@@ -71,6 +98,13 @@ measured per channel:
 USAGE
   python3 prep_session.py /path/to/stems [--config config.yaml]
                                         [--dry-run]
+  python3 prep_session.py /path/to/stems.zip   # zips are extracted + scanned
+  python3 prep_session.py --last               # reuse the remembered folder
+  python3 prep_session.py /path/to/stems --check-session
+  python3 prep_session.py /path/to/stems --new-session "Song Name" \
+      [--template "JG Mix Template"] [--template-group ""] \
+      [--session-location ~/Sessions]
+  python3 prep_session.py --undo-last          # delete the last import's tracks
   * Preview first, always. Type APPLY at the prompt to execute.
   * --dry-run stops after the preview (no Pro Tools connection).
 
@@ -99,6 +133,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 
 import yaml
@@ -113,6 +148,25 @@ SILENT_PEAK = 0.003        # ~-50 dBFS: below this a channel is silent
 DUAL_MONO_RATIO = 0.02     # RMS(L-R)/RMS(signal) below this -> identical
 DUAL_MONO_PEAK_RATIO = 0.05  # peak|L-R|/peak below this -> identical
 
+# Zip input guards (feature 5): refuse clearly above these caps
+# instead of unpacking an unbounded archive into /tmp.
+ZIP_MAX_BYTES = 2 * 1024 ** 3   # 2 GB total uncompressed
+ZIP_MAX_FILES = 500             # entries (audio or not)
+
+# Import chunking (feature 11): files per import_audio call, so the
+# progress bar moves and one bad chunk does not kill the whole run.
+IMPORT_CHUNK_SIZE = 5
+
+# Remembered settings (feature 9): kept in the user's home dir, NOT
+# inside the git checkout, so `git pull` never touches it.
+SETTINGS_FILE = Path.home() / ".goode_prep_settings.json"
+DEFAULT_SETTINGS = {
+    "last_stems_folder": "",
+    "last_session_location": "",
+    "template_name": "JG Mix Template",
+    "template_group": "",
+}
+
 # ---------------------------------------------------------------------------
 # Config loading
 # ---------------------------------------------------------------------------
@@ -123,8 +177,9 @@ def load_yaml(path: Path) -> dict:
 
 
 class PrepConfig:
-    """Holds pair mode + filename cleanup. Nothing else is configured:
-    the app no longer classifies, routes, or colors anything."""
+    """Holds pair mode + filename cleanup + level-warning thresholds.
+    Nothing else is configured: the app no longer classifies, routes,
+    or colors anything."""
 
     def __init__(self, raw: dict):
         self.raw = raw
@@ -139,6 +194,66 @@ class PrepConfig:
         cleanup = raw.get("filename_cleanup", {})
         self.strip_leading = cleanup.get("strip_leading_prefix", "_ ")
         self.strip_trailing = cleanup.get("strip_trailing", "_")
+        # Level-warning thresholds (feature 6): peak amplitudes
+        # (linear 0..1) at which a stem is flagged in the preview.
+        # Warnings only — they never block an import or change a
+        # decision. Defaults match the values documented in the
+        # module docstring; tune them in config.yaml.
+        level_cfg = raw.get("level_warnings", {})
+        self.level_clipped = float(level_cfg.get("clipped_peak", 0.999))
+        self.level_quiet = float(level_cfg.get("quiet_peak", 0.01))
+        self.level_silent = float(level_cfg.get("silent_peak", 0.0001))
+
+
+# ---------------------------------------------------------------------------
+# Remembered settings (feature 9)
+# ---------------------------------------------------------------------------
+
+def load_settings(path: Path | None = None) -> dict:
+    """Read the remembered-settings JSON (home dir, not the repo).
+    Missing / corrupt file -> defaults; a corrupt file is never
+    fatal, it just means nothing is remembered yet."""
+    target = path or SETTINGS_FILE
+    settings = dict(DEFAULT_SETTINGS)
+    try:
+        with open(target, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        if isinstance(raw, dict):
+            for key in DEFAULT_SETTINGS:
+                if key in raw and isinstance(raw[key], str):
+                    settings[key] = raw[key]
+    except (OSError, ValueError):
+        pass
+    return settings
+
+
+def save_settings(settings: dict,
+                  path: Path | None = None) -> Path | None:
+    """Write settings atomically (temp file + rename) so a crash
+    mid-write cannot corrupt the file. Returns the path written,
+    or None on failure (never raises — a lost preference is not
+    worth crashing an import over)."""
+    target = path or SETTINGS_FILE
+    try:
+        tmp = target.with_suffix(".tmp")
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(settings, fh, indent=2)
+            fh.write("\n")
+        os.replace(tmp, target)
+        return target
+    except OSError as exc:
+        print(f"WARNING: could not save settings to {target}: {exc}")
+        return None
+
+
+def update_settings(path: Path | None = None, **kwargs) -> dict:
+    """Load settings, update the given keys, save, return the result."""
+    settings = load_settings(path)
+    for key, value in kwargs.items():
+        if key in DEFAULT_SETTINGS:
+            settings[key] = value
+    save_settings(settings, path)
+    return settings
 
 
 # ---------------------------------------------------------------------------
@@ -224,6 +339,17 @@ class ImportItem:
         self.reason: str = ""
         # Non-empty when the user must decide (skip / import as-is).
         self.problem: str | None = None
+        # Level warning (feature 6): "clipped" / "very quiet" /
+        # "silent" note from the probe's peak, or None. Warning only.
+        self.level_warning: str | None = None
+        # Already-in-session check (feature 7): True when a track
+        # with this (normalized) name already exists in the open
+        # session. Warning only — never auto-skips.
+        self.in_session: bool = False
+        # Actual track name in Pro Tools after import (may differ
+        # from track_name if Pro Tools renamed on collision) — set
+        # by _import_into_engine, used by the report + undo.
+        self.imported_track_name: str | None = None
 
 
 def detect_pairs(items: list[ImportItem]) -> None:
@@ -440,7 +566,8 @@ def _db(ratio: float) -> str:
     return f"{20 * math.log10(ratio):.0f} dB"
 
 
-def decide_single(item: ImportItem, probe: dict) -> None:
+def decide_single(item: ImportItem, probe: dict,
+                  cfg: PrepConfig | None = None) -> None:
     """Set action/status for one non-pair file from its probe."""
     item.channels = probe["channels"]
     item.sample_rate = probe["sample_rate"]
@@ -448,6 +575,13 @@ def decide_single(item: ImportItem, probe: dict) -> None:
     item.ch_rms = probe["ch_rms"]
     item.diff_ratio = probe["diff_ratio"]
     item.diff_peak_ratio = probe["diff_peak_ratio"]
+    # Level warning (feature 6): from the loudest channel's peak.
+    # For a one-sided stereo file the silent channel does not drag
+    # the warning down — max() is the channel that matters. Set
+    # before any problem branch below so the warning survives even
+    # when the file is also flagged for something else.
+    if cfg is not None:
+        item.level_warning = level_warning_for(probe["ch_peak"], cfg)
     ch = probe["channels"]
     if ch == 1:
         item.action = "import mono"
@@ -582,7 +716,7 @@ def analyze_items(items: list[ImportItem], cfg: PrepConfig,
             r.action = "import as-is?"
             r.reason = r.problem
             continue
-        decide_single(r, probe)
+        decide_single(r, probe, cfg)
     detect_pairs(items)
     decide_pairs(items, cfg.pair_mode)
     # In two-mono mode each side keeps its single-file action, with
@@ -688,6 +822,102 @@ def extract_mono_channel(in_path: Path, out_path: Path, channel: int,
 # Scanning, preview, problem resolution
 # ---------------------------------------------------------------------------
 
+def extract_zip_to_temp(zip_path: Path) -> Path:
+    """Extract a stems .zip to a fresh temp dir and return it.
+
+    Guards: total uncompressed size and entry count are capped
+    (ZIP_MAX_BYTES / ZIP_MAX_FILES) — checked from the zip index
+    before anything is written, and refused clearly above the cap.
+    __MACOSX/ entries and hidden files/folders are skipped (they
+    are macOS metadata, not stems). The caller owns the returned
+    dir and must delete it when done (the GUI keeps it until the
+    import finishes; the CLI deletes it in a finally block)."""
+    try:
+        zf = zipfile.ZipFile(zip_path)
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f"not a readable zip file: {zip_path}") from exc
+    with zf:
+        infos = zf.infolist()
+        if len(infos) > ZIP_MAX_FILES:
+            raise ValueError(
+                f"zip has {len(infos)} entries (cap {ZIP_MAX_FILES}) — "
+                f"refusing to extract; unzip it by hand and pick the "
+                f"folder instead")
+        total = sum(i.file_size for i in infos)
+        if total > ZIP_MAX_BYTES:
+            raise ValueError(
+                f"zip unpacks to {total / 1024 ** 3:.1f} GB (cap "
+                f"{ZIP_MAX_BYTES / 1024 ** 3:.0f} GB) — refusing to "
+                f"extract; unzip it by hand and pick the folder "
+                f"instead")
+        dest = Path(tempfile.mkdtemp(prefix="prep_zip_"))
+        for info in infos:
+            name = info.filename
+            if info.is_dir():
+                continue
+            parts = [p for p in Path(name).parts
+                     if p not in (".", "..")]
+            if not parts:
+                continue
+            if parts[0] == "__MACOSX__" or any(
+                    p.startswith(".") for p in parts):
+                continue
+            target = dest.joinpath(*parts)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info) as src, open(target, "wb") as out:
+                shutil.copyfileobj(src, out)
+    return dest
+
+
+def resolve_stems_source(source: Path) -> tuple[Path, Path | None]:
+    """Accept a stems folder OR a .zip of stems.
+
+    Returns (stems_dir, temp_dir): for a folder, temp_dir is None;
+    for a .zip, stems_dir is the extraction dir and temp_dir is the
+    dir to delete when the run is done. Raises FileNotFoundError /
+    ValueError with a clear message when the source is unusable."""
+    if source.suffix.lower() == ".zip":
+        if not source.is_file():
+            raise FileNotFoundError(f"zip file not found: {source}")
+        tmp = extract_zip_to_temp(source)
+        return tmp, tmp
+    if not source.is_dir():
+        raise FileNotFoundError(f"stems folder not found: {source}")
+    return source, None
+
+
+def level_warning_for(peaks: list[float], cfg: PrepConfig) -> str | None:
+    """Level warning for one file from its per-channel peaks
+    (feature 6). Warnings only — never blocks an import or changes
+    a decision. Thresholds come from config.yaml."""
+    if not peaks:
+        return None
+    peak = max(peaks)
+    if peak >= cfg.level_clipped:
+        return (f"CLIPPED — peak {peak:.3f} at/near 0 dBFS, check for "
+                f"distortion")
+    if peak < cfg.level_silent:
+        return (f"silent — peak {peak:.4f}, no audible signal")
+    if peak < cfg.level_quiet:
+        return (f"very quiet — peak {peak:.3f}, well below normal "
+                f"level")
+    return None
+
+
+def display_notes(item: ImportItem) -> str:
+    """Notes column for one preview row: the reason, plus the level
+    warning and the already-in-session flag when set."""
+    notes = item.reason
+    if item.level_warning:
+        notes = f"{notes} | {item.level_warning}" if notes \
+            else item.level_warning
+    if item.in_session:
+        notes = (f"{notes} | ALREADY IN SESSION — check before "
+                 f"re-importing" if notes
+                 else "ALREADY IN SESSION — check before re-importing")
+    return notes
+
+
 def scan_stems(stems_dir: Path, cfg: PrepConfig) -> list[ImportItem]:
     """All audio files in the stems dir, including subfolders.
 
@@ -759,10 +989,11 @@ def print_plan(items: list[ImportItem], cfg: PrepConfig) -> None:
         print(f"  {(r.rel_path or r.path.name):<42} "
               f"{r.track_name[:26]:<26} {ch:<4} {sr:<4} "
               f"{r.action:<36}")
-        if r.reason and r.status == "problem":
-            print(f"    ! {r.reason}")
-        elif r.reason:
-            print(f"      {r.reason}")
+        notes = display_notes(r)
+        if notes and r.status == "problem":
+            print(f"    ! {notes}")
+        elif notes:
+            print(f"      {notes}")
     print(f"\n{len(ok)} to import, {len(combined)} combined into pairs, "
           f"{len(skipped)} skipped, {len(problems)} problem(s)")
     if problems:
@@ -842,102 +1073,293 @@ def _audio_file_sample_rate(path: Path) -> int | None:
         return None
 
 
-def _execute_import(units: list[tuple[ImportItem, Path]],
-                    cfg: PrepConfig, results: list[ImportItem],
-                    report_path: Path | None) -> None:
-    """Import the prepared files into the open Pro Tools session.
+def _import_ptsl():
+    """Import the py-ptsl names the Pro Tools calls need.
 
-    Units are (item, file) pairs — a file may be the original stem,
-    a combined pair WAV, or a mono extract. Uses Import Audio with
-    Copy + ConvertAudio ONLY — the script never uses AddAudio/link:
-    Josh's rule is stems live in the session folder, converted to
+    The import name is `ptsl`, not `pro_tools_session_lib` (the pip
+    package is called py-ptsl, the module it installs is ptsl), and
+    the engine is opened with the open_engine() context manager —
+    py-ptsl 602.0.1 has no PTSLEngine class and no engine.connect().
+    Returns (open_engine, pt). Raises RuntimeError (never exits)
+    when py-ptsl is missing — the callers decide how to report it
+    (CLI exits, GUI shows a dialog, the session check degrades
+    gracefully), and a bare exit inside a GUI worker thread would
+    kill the thread silently with the window stuck on "Checking…"."""
+    try:
+        from ptsl import open_engine
+        import ptsl.PTSL_pb2 as pt
+        return open_engine, pt
+    except ImportError as exc:
+        raise RuntimeError(
+            "py-ptsl is not installed. Install with:\n"
+            "  ~/venv/bin/python -m pip install py-ptsl==602.0.1"
+        ) from exc
+
+
+class _TrackIdOrNameOp:
+    """Mixin for PTSL ops whose request has a track_ids/track_names
+    pair (same pattern as probe_capabilities.py).
+
+    The client serialises with always_print_fields_with_no_presence,
+    so whichever half was NOT passed still arrives in the JSON as an
+    empty list — and Pro Tools 2026 rejects the request with "Only
+    one of 'track_ids' and 'track_names' must be defined". Drop the
+    empty half before sending."""
+    def json_messup(self, in_json):
+        d = json.loads(in_json)
+        if not d.get("track_ids"):
+            d.pop("track_ids", None)
+        if not d.get("track_names"):
+            d.pop("track_names", None)
+        return json.dumps(d)
+
+
+def _cmd_err(exc: Exception) -> str:
+    """Readable detail from a PTSL error (CommandError's repr is
+    empty — the real message lives in str(exc))."""
+    text = str(exc).strip()
+    return text if text else repr(exc)
+
+
+def get_open_session_tracks() -> tuple[str | None, list[str] | None,
+                                       str | None]:
+    """(session_name, track_names, error) for the open session
+    (feature 7). error is None on success; on any failure it is a
+    plain-language message and the other two are None. Never raises
+    — the preview must keep working with no Pro Tools open."""
+    try:
+        open_engine, _pt = _import_ptsl()
+    except RuntimeError as exc:
+        return None, None, str(exc)
+    try:
+        with open_engine(company_name="GoodePrep",
+                         application_name="prep_session.py") as engine:
+            return engine.session_name(), \
+                [t.name for t in engine.track_list()], None
+    except Exception as exc:
+        return None, None, (
+            f"could not reach Pro Tools: {_cmd_err(exc)} — is a "
+            f"session open with scripting enabled? "
+            f"(Setup > Preferences > Collaboration, or Preferences > "
+            f"Operation > Scripting in 2026.x)")
+
+
+def mark_already_in_session(items: list[ImportItem],
+                            track_names: list[str]) -> int:
+    """Flag preview items whose (normalized) track name already
+    exists in the open session (feature 7). Returns the count
+    flagged. Warning only — statuses are untouched, nothing is
+    ever auto-skipped."""
+    existing = {normalize(t) for t in track_names}
+    count = 0
+    for r in items:
+        if normalize(r.track_name) in existing:
+            r.in_session = True
+            count += 1
+    return count
+
+
+def sanitize_session_name(name: str) -> str:
+    """Make a string safe as a Pro Tools session name: Pro Tools
+    rejects / \\ : * ? " < > | in file/session names."""
+    cleaned = re.sub(r"[/\\:*?\"<>|]", "-", name).strip().strip(".")
+    return cleaned or "Untitled Session"
+
+
+def find_latest_report(script_dir: Path | None = None
+                       ) -> tuple[Path, dict] | None:
+    """Newest parseable import report (prep-report-*.txt next to the
+    script — JSON content, .txt extension kept from the original
+    report writer). Returns (path, report dict) or None when there
+    is no report at all. Unparseable files are skipped, not fatal."""
+    base = script_dir or SCRIPT_DIR
+    candidates = sorted(base.glob("prep-report-*.txt"),
+                        key=lambda p: p.stat().st_mtime, reverse=True)
+    for path in candidates:
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                report = json.load(fh)
+            if isinstance(report, dict) and report.get("imported"):
+                return path, report
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def undo_import_from_report(report: dict) -> dict:
+    """Delete exactly the tracks listed in an import report
+    (feature 8). Only exact name matches, only in the currently
+    open session — refuses with a clear error when the open
+    session's name does not match the report's session.
+
+    Returns {"session", "deleted": [...], "missing": [...],
+    "still_present": [...], "error": str | None}. Never deletes
+    anything not listed in the report."""
+    try:
+        open_engine, _pt = _import_ptsl()
+    except RuntimeError as exc:
+        return {"session": report.get("session", ""), "deleted": [],
+                "missing": [], "still_present": [],
+                "error": str(exc)}
+    from ptsl.ops import Operation
+
+    class CId_DeleteTracks(_TrackIdOrNameOp, Operation):
+        pass
+
+    tracks = [entry.get("track") for entry in report.get("imported", [])
+              if entry.get("track")]
+    if not tracks:
+        return {"session": report.get("session", ""),
+                "deleted": [], "missing": [],
+                "still_present": [],
+                "error": "the report lists no imported tracks"}
+    report_session = report.get("session", "")
+    try:
+        with open_engine(company_name="GoodePrep",
+                         application_name="prep_session.py") as engine:
+            open_name = engine.session_name()
+            if normalize(open_name) != normalize(report_session):
+                return {"session": open_name, "deleted": [],
+                        "missing": [], "still_present": [],
+                        "error": (
+                            f"the open session is '{open_name}' but "
+                            f"the report is for '{report_session}' — "
+                            f"open the right session first, then undo")}
+            deleted: list[str] = []
+            missing: list[str] = []
+            for name in tracks:
+                present = [t for t in engine.track_list()
+                           if t.name == name]
+                if not present:
+                    missing.append(name)
+                    continue
+                try:
+                    dop = CId_DeleteTracks(track_names=[name])
+                    engine.client.run(dop)
+                    deleted.append(name)
+                except Exception as exc:
+                    missing.append(f"{name} (delete failed: "
+                                   f"{_cmd_err(exc)})")
+            still = [t.name for t in engine.track_list()
+                     if t.name in set(deleted)]
+            return {"session": open_name, "deleted": deleted,
+                    "missing": missing, "still_present": still,
+                    "error": None}
+    except Exception as exc:
+        return {"session": report_session, "deleted": [],
+                "missing": [], "still_present": [],
+                "error": f"could not reach Pro Tools: {_cmd_err(exc)}"}
+
+
+def _import_into_engine(engine, units, cfg, report_path, progress=None,
+                        created_from=None):
+    """Import prepared units into the session open on `engine`.
+
+    `engine` is an already-open py-ptsl engine — the caller owns the
+    connection (_execute_import for the open session,
+    _execute_import_new_session after creating one from a template).
+    Uses Import Audio with Copy + ConvertAudio ONLY — never
+    AddAudio/link: stems live in the session folder, converted to
     the session sample rate by Pro Tools itself.
+
+    Import runs in chunks of IMPORT_CHUNK_SIZE files per
+    import_audio call, on this one connection: if a chunk fails,
+    the rest still run and the summary reports exactly which files
+    imported and which did not.
 
     SRC verification: after import, the sample rate of each copy in
     the session's Audio Files folder is read back and compared with
     the session rate from Pro Tools. A copy that did not convert
     shows as MISMATCH in the report — it is reported, never fixed
     silently.
-    """
-    # NOTE: the import name is `ptsl`, not `pro_tools_session_lib`
-    # (the pip package is called py-ptsl, the module it installs is
-    # ptsl), and the engine is opened with the open_engine() context
-    # manager — py-ptsl 602.0.1 has no PTSLEngine class and no
-    # engine.connect(). The probe script (probe_capabilities.py)
-    # uses this exact pattern and it works against Pro Tools.
-    try:
-        from ptsl import open_engine
-        import ptsl.PTSL_pb2 as pt
-    except ImportError:
-        print("ERROR: py-ptsl is not installed. Install with:")
-        print("  ~/venv/bin/python -m pip install py-ptsl==602.0.1")
-        sys.exit(1)
 
-    files = [str(f) for _, f in units]
-    print(f"Connecting to Pro Tools and importing {len(files)} file(s) "
-          f"with Copy + ConvertAudio...")
-    session_name = ""
+    `progress` is an optional callback (phase, done, total, message)
+    — phase is "import" here; the prepare phase is reported by
+    execute(). `created_from` (new-session flow) is recorded in the
+    report when given. Returns (imported_units, failed_units)
+    where failed_units is a list of (item, error) pairs.
+    """
+    import ptsl.PTSL_pb2 as pt
+    session_name = engine.session_name()
+    print(f"Session: {session_name}")
     session_sr: int | None = None
+    try:
+        session_sr = int(engine.session_sample_rate())
+        print(f"Session sample rate: {session_sr} Hz")
+    except Exception:
+        print("Could not read session sample rate from Pro Tools — "
+              "SRC verification will be skipped.")
     session_dir: Path | None = None
+    try:
+        session_dir = Path(engine.session_path()).parent
+    except Exception:
+        pass
+    # Track ids before import, so the report lists exactly the
+    # tracks this run created — not same-named tracks that were
+    # already there (the "already in session" case).
+    before_ids: set = set()
+    try:
+        before_ids = {t.id for t in engine.track_list()}
+    except Exception:
+        pass
+    imported_units: list[tuple[ImportItem, Path]] = []
+    failed_units: list[tuple[ImportItem, str]] = []
+    total = len(units)
+    done = 0
+    for start in range(0, total, IMPORT_CHUNK_SIZE):
+        chunk = units[start:start + IMPORT_CHUNK_SIZE]
+        try:
+            engine.import_audio(
+                [str(f) for _, f in chunk],
+                audio_operations=pt.ConvertAudio,
+                audio_destination=pt.MD_NewTrack,
+                audio_location=pt.ML_SessionStart,
+            )
+            imported_units.extend(chunk)
+        except Exception as exc:
+            msg = _cmd_err(exc)
+            print(f"ERROR importing chunk "
+                  f"{start // IMPORT_CHUNK_SIZE + 1} "
+                  f"({', '.join(r.track_name for r, _ in chunk)}): "
+                  f"{msg}")
+            print("If Pro Tools showed a dialog (e.g. sample rate "
+                  "mismatch), the import may not have completed. "
+                  "Check the session before re-running.")
+            failed_units.extend((r, msg) for r, _ in chunk)
+        done += len(chunk)
+        if progress is not None:
+            progress("import", done, total,
+                     f"Imported {done}/{total} file(s)")
+    # Map the new tracks back by id, so the report (and undo) name
+    # the tracks this run actually created, with Pro Tools' actual
+    # names (it renames on collision, e.g. "KICK" -> "KICK 01").
     imported_track_names: list[str] = []
     try:
-        # open_engine connects and registers with Pro Tools right
-        # away (Client.__init__ is eager), so the whole `with`
-        # sits inside this try — a failure here means Pro Tools
-        # is not reachable, not a bad import call.
-        with open_engine(company_name="GoodePrep",
-                         application_name="prep_session.py") as engine:
-            session_name = engine.session_name()
-            print(f"Session: {session_name}")
-            try:
-                session_sr = int(engine.session_sample_rate())
-                print(f"Session sample rate: {session_sr} Hz")
-            except Exception:
-                print("Could not read session sample rate from Pro "
-                      "Tools — SRC verification will be skipped.")
-            try:
-                session_dir = Path(engine.session_path()).parent
-            except Exception:
-                pass
-            try:
-                engine.import_audio(
-                    files,
-                    audio_operations=pt.ConvertAudio,
-                    audio_destination=pt.MD_NewTrack,
-                    audio_location=pt.ML_SessionStart,
-                )
-            except Exception as exc:
-                print(f"ERROR importing audio: {exc}")
-                print("If Pro Tools showed a dialog (e.g. sample rate "
-                      "mismatch), the import may not have completed. "
-                      "Check the session before re-running.")
-                sys.exit(1)
-            imported = [r for r, _ in units]
-            # Map the new tracks back by name, so the report can list
-            # what was actually imported.
-            try:
-                for t in engine.track_list():
-                    if normalize(t.name) in {normalize(r.track_name)
-                                             for r in imported}:
-                        imported_track_names.append(t.name)
-            except Exception:
-                pass
-    except Exception as exc:
-        print(f"ERROR: could not connect to Pro Tools: {exc}")
-        print("Is Pro Tools open with a session and scripting "
-              "enabled? (Setup > Preferences > Collaboration, or "
-              "Preferences > Operation > Scripting in 2026.x)")
-        print("The first time this app connects, Pro Tools asks you "
-              "to authorize it — allow 'GoodePrep / prep_session.py'.")
-        sys.exit(1)
+        after = engine.track_list()
+        new_tracks = [t for t in after if t.id not in before_ids]
+        exact = {normalize(t.name): t for t in new_tracks}
+        for r, _ in imported_units:
+            want = normalize(r.track_name)
+            match = exact.get(want)
+            if match is None:
+                cands = [t for t in new_tracks
+                         if normalize(t.name).startswith(want + " ")]
+                match = cands[0] if len(cands) == 1 else None
+            r.imported_track_name = \
+                match.name if match is not None else r.track_name
+            imported_track_names.append(r.imported_track_name)
+    except Exception:
+        for r, _ in imported_units:
+            r.imported_track_name = r.track_name
+            imported_track_names.append(r.track_name)
     # SRC verification against the Audio Files copies.
     audio_dir = (session_dir / "Audio Files") if session_dir else None
     lines: list[str] = []
-    for r, f in units:
+    for r, f in imported_units:
         verdict = "not verified"
         copy_sr: int | None = None
         if audio_dir and audio_dir.is_dir():
-            needle = normalize(r.track_name)
+            needle = normalize(r.imported_track_name or r.track_name)
             candidates = [
                 p for p in audio_dir.iterdir()
                 if p.is_file()
@@ -955,17 +1377,23 @@ def _execute_import(units: list[tuple[ImportItem, Path]],
                        f"{session_sr} Hz — check the file")
         elif copy_sr is not None:
             verdict = f"copy is {copy_sr} Hz (session rate unknown)"
-        src_line = (f"  - {r.track_name}: {r.action}"
+        src_line = (f"  - {r.imported_track_name or r.track_name}: "
+                    f"{r.action}"
                     + (f" (combined from {r.combined_from[0]} + "
                        f"{r.combined_from[1]})" if r.combined_from
                        else "")
                     + f" — {verdict}")
         lines.append(src_line)
+    for r, msg in failed_units:
+        lines.append(f"  - {r.track_name}: FAILED — {msg}")
     print("\nImported:")
     print("\n".join(lines))
     if imported_track_names:
         print(f"\n{len(imported_track_names)} new track(s) found in "
               f"the session by name.")
+    if failed_units:
+        print(f"\n{len(failed_units)} file(s) did NOT import "
+              f"(see FAILED lines above) — the rest imported fine.")
     print("\nNext steps: run the SoundFlow script "
           "'Prep_Selected_Tracks__Classify_Move_Route_Color.js' on "
           "the imported tracks to file, route and color them; demo "
@@ -979,24 +1407,166 @@ def _execute_import(units: list[tuple[ImportItem, Path]],
                 "session_sample_rate": session_sr,
                 "imported": [
                     {"file": r.rel_path or r.path.name,
-                     "track": r.track_name,
+                     "track": r.imported_track_name or r.track_name,
                      "action": r.action,
                      "combined_from": r.combined_from}
-                    for r, _ in units],
+                    for r, _ in imported_units],
+                "failed": [
+                    {"track": r.track_name, "error": msg}
+                    for r, msg in failed_units],
                 "src_verification": lines,
             }
+            if created_from is not None:
+                report["created_from_template"] = created_from
             with open(report_path, "w", encoding="utf-8") as fh:
                 json.dump(report, fh, indent=2)
             print(f"\nReport saved to {report_path}")
         except Exception as exc:
             print(f"Could not write report: {exc}")
+    return imported_units, failed_units
+
+
+def _execute_import(units: list[tuple[ImportItem, Path]],
+                    cfg: PrepConfig, results: list[ImportItem],
+                    report_path: Path | None,
+                    progress=None) -> tuple[list, list]:
+    """Import the prepared files into the open Pro Tools session.
+
+    Opens one engine connection and imports into whatever session
+    is open. Returns (imported_units, failed_units) — see
+    _import_into_engine. A connection failure still exits (nothing
+    could be imported at all)."""
+    try:
+        open_engine, _pt = _import_ptsl()
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}")
+        sys.exit(1)
+    print(f"Connecting to Pro Tools and importing {len(units)} "
+          f"file(s) with Copy + ConvertAudio...")
+    try:
+        # open_engine connects and registers with Pro Tools right
+        # away (Client.__init__ is eager), so the whole `with`
+        # sits inside this try — a failure here means Pro Tools
+        # is not reachable, not a bad import call.
+        with open_engine(company_name="GoodePrep",
+                         application_name="prep_session.py") as engine:
+            return _import_into_engine(engine, units, cfg, report_path,
+                                       progress)
+    except Exception as exc:
+        print(f"ERROR: could not connect to Pro Tools: {exc}")
+        print("Is Pro Tools open with a session and scripting "
+              "enabled? (Setup > Preferences > Collaboration, or "
+              "Preferences > Operation > Scripting in 2026.x)")
+        print("The first time this app connects, Pro Tools asks you "
+              "to authorize it — allow 'GoodePrep / prep_session.py'.")
+        sys.exit(1)
+
+
+def _execute_import_new_session(
+        units: list[tuple[ImportItem, Path]],
+        cfg: PrepConfig, results: list[ImportItem],
+        report_path: Path | None, new_session: dict,
+        progress=None) -> tuple[list, list]:
+    """Create a fresh session from a Pro Tools template, then import
+    the prepared files into it — all on ONE engine connection.
+
+    new_session: {template_group, template_name, session_name,
+    location}. The app only needs the template's NAME (and the
+    group folder it sits in, blank for a top-level template) —
+    nothing about the template's contents is assumed, read, or
+    hardcoded, so any user can point the app at their own template
+    and Josh can restructure his without breaking the app. The
+    template defines the new session's sample rate / format / I/O
+    — the builder's defaults are left alone and the resulting rate
+    is verified afterwards by the SRC check in _import_into_engine.
+
+    Returns (imported_units, failed_units). Exits (nothing
+    imported) when the template is not found or the new session
+    does not become the open session."""
+    try:
+        open_engine, _pt = _import_ptsl()
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}")
+        sys.exit(1)
+    template_name = new_session["template_name"]
+    template_group = new_session.get("template_group", "")
+    session_name = sanitize_session_name(new_session["session_name"])
+    location = Path(new_session["location"])
+    try:
+        location.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"ERROR: could not create session location "
+              f"{location}: {exc}")
+        sys.exit(1)
+    print(f"Creating session '{session_name}' from template "
+          f"'{template_name}'"
+          + (f" (group '{template_group}')" if template_group
+             else " (top-level template)")
+          + f" in {location} ...")
+    try:
+        with open_engine(company_name="GoodePrep",
+                         application_name="prep_session.py") as engine:
+            try:
+                engine.create_session_from_template(
+                    template_group, template_name, session_name,
+                    str(location)).create()
+            except Exception as exc:
+                print(f"ERROR: could not create a session from "
+                      f"template '{template_name}': {_cmd_err(exc)}")
+                print("Check the template name and group in Pro "
+                      "Tools: Dashboard > Session Templates — the "
+                      "group is the folder the template sits in "
+                      "under Session Templates (leave it blank for "
+                      "a top-level template). Nothing was imported.")
+                sys.exit(1)
+            # The new session should now be the open session — prove
+            # it before importing anything into it.
+            try:
+                actual = engine.session_name()
+            except Exception as exc:
+                print("ERROR: the session was created but Pro Tools "
+                      "did not report an open session: "
+                      f"{_cmd_err(exc)}")
+                sys.exit(1)
+            if normalize(actual) != normalize(session_name):
+                print(f"ERROR: created '{session_name}' but the open "
+                      f"session is '{actual}' — refusing to import "
+                      f"into the wrong session.")
+                sys.exit(1)
+            return _import_into_engine(
+                engine, units, cfg, report_path, progress,
+                created_from={"template_name": template_name,
+                              "template_group": template_group,
+                              "session_name": session_name,
+                              "location": str(location)})
+    except Exception as exc:
+        print(f"ERROR: could not connect to Pro Tools: {exc}")
+        print("Is Pro Tools open with scripting enabled? (Setup > "
+              "Preferences > Collaboration, or Preferences > "
+              "Operation > Scripting in 2026.x)")
+        print("The first time this app connects, Pro Tools asks you "
+              "to authorize it — allow 'GoodePrep / prep_session.py'.")
+        sys.exit(1)
 
 
 def execute(items: list[ImportItem], cfg: PrepConfig,
-            ffmpeg_cmd: str | None) -> None:
+            ffmpeg_cmd: str | None, progress=None,
+            new_session: dict | None = None) -> dict:
     """Combine L/R pairs and extract mono channels with ffmpeg, then
     import everything into Pro Tools. Runs only after the preview
-    was confirmed (APPLY)."""
+    was confirmed (APPLY).
+
+    progress: optional callback (phase, done, total, message) —
+    "prepare" while ffmpeg builds combined/mono files, "import"
+    while chunks import (see _import_into_engine). The CLI passes
+    None and prints as before.
+
+    new_session: optional dict {template_group, template_name,
+    session_name, location} — when given, a fresh session is
+    created from the template first and the stems import into it.
+
+    Returns {"imported": [ImportItem], "failed": [(ImportItem,
+    str)], "report_path": Path | None}."""
     units: list[tuple[ImportItem, Path]] = []
     to_import = [r for r in items if r.status == "ok"]
     needs_ffmpeg = any(
@@ -1012,63 +1582,76 @@ def execute(items: list[ImportItem], cfg: PrepConfig,
     work_dir = Path(tempfile.mkdtemp(prefix="prep_import_"))
     used_names: set[str] = set()
     try:
-        for r in to_import:
-            partner = (next((x for x in items
-                             if str(x.path) == r.pair_with), None)
-                       if r.pair_with else None)
-            pair_ok = (r.pair_with and cfg.pair_mode == "stereo"
-                       and partner is not None
-                       and partner.status == "ok")
-            if pair_ok:
-                if r.pair_side != "l":
-                    r.status = "combined"
-                    continue
-                base = re.sub(r"\s+[LRlr]$", "", r.track_name)
-                out_name = safe_filename(base)
-                if out_name in used_names:
-                    out_name = safe_filename(base + "_2")
-                used_names.add(out_name)
-                out_path = work_dir / out_name
-                try:
-                    combine_stereo_pair(
-                        r.path, partner.path, out_path,
-                        r.side_channel if r.side_channel is not None
-                        else 0,
-                        partner.side_channel
-                        if partner.side_channel is not None else 1,
-                        ffmpeg_cmd or "ffmpeg")
-                except RuntimeError as exc:
-                    print(f"ERROR: {exc}")
-                    sys.exit(1)
-                r.import_path = out_path
-                r.combined_from = (r.path.name, partner.path.name)
-                r.action = (f"L/R pair -> 1 stereo '{base}' "
-                            f"({r.path.name} ch "
-                            f"{'L' if r.side_channel == 0 else 'R'} + "
-                            f"{partner.path.name} ch "
-                            f"{'L' if partner.side_channel == 0 else 'R'})")
-                units.append((r, out_path))
-            elif r.mono_channel is not None:
-                out_name = safe_filename(r.track_name)
-                if out_name in used_names:
-                    out_name = safe_filename(r.track_name + "_2")
-                used_names.add(out_name)
-                out_path = work_dir / out_name
-                try:
-                    extract_mono_channel(r.path, out_path,
-                                         r.mono_channel,
-                                         ffmpeg_cmd or "ffmpeg")
-                except RuntimeError as exc:
-                    print(f"ERROR: {exc}")
-                    sys.exit(1)
-                r.import_path = out_path
-                units.append((r, out_path))
-            else:
-                r.import_path = r.path
-                units.append((r, r.path))
+        for idx, r in enumerate(to_import):
+            try:
+                partner = (next((x for x in items
+                                 if str(x.path) == r.pair_with), None)
+                           if r.pair_with else None)
+                pair_ok = (r.pair_with and cfg.pair_mode == "stereo"
+                           and partner is not None
+                           and partner.status == "ok")
+                if pair_ok:
+                    if r.pair_side != "l":
+                        r.status = "combined"
+                        continue
+                    base = re.sub(r"\s+[LRlr]$", "", r.track_name)
+                    out_name = safe_filename(base)
+                    if out_name in used_names:
+                        out_name = safe_filename(base + "_2")
+                    used_names.add(out_name)
+                    out_path = work_dir / out_name
+                    try:
+                        combine_stereo_pair(
+                            r.path, partner.path, out_path,
+                            r.side_channel if r.side_channel is not None
+                            else 0,
+                            partner.side_channel
+                            if partner.side_channel is not None else 1,
+                            ffmpeg_cmd or "ffmpeg")
+                    except RuntimeError as exc:
+                        print(f"ERROR: {exc}")
+                        sys.exit(1)
+                    r.import_path = out_path
+                    r.combined_from = (r.path.name, partner.path.name)
+                    r.action = (f"L/R pair -> 1 stereo '{base}' "
+                                f"({r.path.name} ch "
+                                f"{'L' if r.side_channel == 0 else 'R'} + "
+                                f"{partner.path.name} ch "
+                                f"{'L' if partner.side_channel == 0 else 'R'})")
+                    units.append((r, out_path))
+                elif r.mono_channel is not None:
+                    out_name = safe_filename(r.track_name)
+                    if out_name in used_names:
+                        out_name = safe_filename(r.track_name + "_2")
+                    used_names.add(out_name)
+                    out_path = work_dir / out_name
+                    try:
+                        extract_mono_channel(r.path, out_path,
+                                             r.mono_channel,
+                                             ffmpeg_cmd or "ffmpeg")
+                    except RuntimeError as exc:
+                        print(f"ERROR: {exc}")
+                        sys.exit(1)
+                    r.import_path = out_path
+                    units.append((r, out_path))
+                else:
+                    r.import_path = r.path
+                    units.append((r, r.path))
+            finally:
+                if progress is not None:
+                    progress("prepare", idx + 1, len(to_import),
+                             f"Preparing {r.track_name}…")
         stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
         report_path = SCRIPT_DIR / f"prep-report-{stamp}.txt"
-        _execute_import(units, cfg, to_import, report_path)
+        if new_session is not None:
+            imported, failed = _execute_import_new_session(
+                units, cfg, to_import, report_path, new_session,
+                progress)
+        else:
+            imported, failed = _execute_import(
+                units, cfg, to_import, report_path, progress)
+        return {"imported": imported, "failed": failed,
+                "report_path": report_path}
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 
@@ -1077,51 +1660,182 @@ def execute(items: list[ImportItem], cfg: PrepConfig,
 # CLI
 # ---------------------------------------------------------------------------
 
+def _run_undo_last() -> int:
+    """CLI --undo-last: show the latest report, confirm, delete its
+    tracks. Returns a process exit code."""
+    found = find_latest_report()
+    if found is None:
+        print("No import report found — nothing to undo.")
+        return 1
+    path, report = found
+    tracks = [e.get("track") for e in report.get("imported", [])
+              if e.get("track")]
+    print(f"Latest import report: {path}")
+    print(f"  Session: {report.get('session', '?')}")
+    print(f"  Imported: {report.get('generated_at', '?')}")
+    print(f"  Tracks ({len(tracks)}):")
+    for name in tracks:
+        print(f"    - {name}")
+    confirm = input("\nDelete exactly these tracks from the currently "
+                    "open session? Type UNDO to confirm, anything else "
+                    "to cancel: ")
+    if confirm.strip() != "UNDO":
+        print("Cancelled — nothing deleted.")
+        return 0
+    result = undo_import_from_report(report)
+    if result["error"]:
+        print(f"ERROR: {result['error']}")
+        return 1
+    if result["deleted"]:
+        print(f"Deleted {len(result['deleted'])} track(s) from "
+              f"'{result['session']}':")
+        for name in result["deleted"]:
+            print(f"  - {name}")
+    if result["missing"]:
+        print(f"{len(result['missing'])} track(s) were already gone "
+              f"or could not be deleted:")
+        for name in result["missing"]:
+            print(f"  - {name}")
+    if result["still_present"]:
+        print("WARNING — these tracks are still in the session, "
+              "delete them by hand:")
+        for name in result["still_present"]:
+            print(f"  - {name}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Import stems into the open Pro Tools session "
                     "(preview first, APPLY to execute).")
-    parser.add_argument("stems_dir", help="Folder of stem files "
-                                          "(audio files anywhere inside, "
-                                          "including subfolders)")
+    parser.add_argument("stems_dir", nargs="?",
+                        help="Folder of stem files (audio files "
+                             "anywhere inside, including subfolders) "
+                             "or a .zip of stems (extracted + scanned)")
     parser.add_argument("--config", default=str(DEFAULT_CONFIG),
                         help="config.yaml path")
     parser.add_argument("--dry-run", action="store_true",
                         help="Preview only; never connect to Pro Tools")
+    parser.add_argument("--last", action="store_true",
+                        help="Use the remembered stems folder "
+                             "(~/.goode_prep_settings.json)")
+    parser.add_argument("--check-session", action="store_true",
+                        help="Compare preview track names with the open "
+                             "session and warn about duplicates "
+                             "(needs Pro Tools open)")
+    parser.add_argument("--new-session", default=None, metavar="NAME",
+                        help="Create a fresh session with this name "
+                             "from a template and import into it")
+    parser.add_argument("--template", default=None,
+                        help="Template name for --new-session "
+                             "(default: remembered, else "
+                             "'JG Mix Template')")
+    parser.add_argument("--template-group", default=None,
+                        help="Template group for --new-session "
+                             "(default: remembered, else blank = "
+                             "top-level template)")
+    parser.add_argument("--session-location", default=None,
+                        help="Where to create the new session "
+                             "(default: remembered location, else "
+                             "current directory)")
+    parser.add_argument("--undo-last", action="store_true",
+                        help="Delete the tracks from the latest import "
+                             "report (asks first, session must match)")
     args = parser.parse_args(argv)
+    if args.undo_last:
+        return _run_undo_last()
+    settings = load_settings()
+    if args.stems_dir is None:
+        if args.last:
+            remembered = settings.get("last_stems_folder", "")
+            if not remembered:
+                print("ERROR: no stems folder remembered yet — pass "
+                      "a folder (or a .zip) explicitly.")
+                return 1
+            args.stems_dir = remembered
+        else:
+            parser.error("stems_dir is required (or --last / "
+                         "--undo-last)")
     cfg = PrepConfig(load_yaml(Path(args.config)))
-    stems_dir = Path(args.stems_dir)
+    source = Path(args.stems_dir)
+    zip_tmpdir: Path | None = None
     try:
-        items = scan_stems(stems_dir, cfg)
-    except FileNotFoundError as exc:
-        print(f"ERROR: {exc}")
-        return 1
-    ffmpeg_cmd, ffmpeg_src = resolve_ffmpeg(cfg.ffmpeg_path)
-    print(f"ffmpeg: {ffmpeg_src}"
-          + (f" ({ffmpeg_cmd})" if ffmpeg_cmd else ""))
-    print(f"Stems folder: {stems_dir}")
-    analyze_items(items, cfg, ffmpeg_cmd)
-    print("\n== PREVIEW (nothing is imported yet) ==")
-    print_plan(items, cfg)
-    if args.dry_run:
-        # Dry run stops after the preview — it must never prompt for
-        # problem resolution (that input() would block forever when
-        # stdin is not a terminal).
-        print("\n(dry run — nothing imported)")
-        return 0
-    if any(r.status == "problem" for r in items):
-        if not resolve_problems(items):
-            print("Aborted.")
+        try:
+            stems_dir, zip_tmpdir = resolve_stems_source(source)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"ERROR: {exc}")
             return 1
-        print("\n== UPDATED PREVIEW ==")
+        try:
+            items = scan_stems(stems_dir, cfg)
+        except FileNotFoundError as exc:
+            print(f"ERROR: {exc}")
+            return 1
+        # Remember the folder that was just used (source path as
+        # given — a .zip or a folder).
+        update_settings(last_stems_folder=str(source))
+        ffmpeg_cmd, ffmpeg_src = resolve_ffmpeg(cfg.ffmpeg_path)
+        print(f"ffmpeg: {ffmpeg_src}"
+              + (f" ({ffmpeg_cmd})" if ffmpeg_cmd else ""))
+        print(f"Stems folder: {stems_dir}")
+        analyze_items(items, cfg, ffmpeg_cmd)
+        if args.check_session:
+            _name, tracks, err = get_open_session_tracks()
+            if err is not None:
+                print(f"\nSession check unavailable: {err}")
+            else:
+                flagged = mark_already_in_session(items, tracks or [])
+                print(f"\nSession check ({_name}): {flagged} track(s) "
+                      f"already in the session (marked in the preview).")
+        print("\n== PREVIEW (nothing is imported yet) ==")
         print_plan(items, cfg)
-    confirm = input("\nType APPLY to import these files into Pro "
-                    "Tools, or anything else to cancel: ")
-    if confirm.strip() != "APPLY":
-        print("Cancelled — nothing imported.")
+        if args.dry_run:
+            # Dry run stops after the preview — it must never prompt
+            # for problem resolution (that input() would block
+            # forever when stdin is not a terminal).
+            print("\n(dry run — nothing imported)")
+            return 0
+        if any(r.status == "problem" for r in items):
+            if not resolve_problems(items):
+                print("Aborted.")
+                return 1
+            print("\n== UPDATED PREVIEW ==")
+            print_plan(items, cfg)
+        confirm = input("\nType APPLY to import these files into Pro "
+                        "Tools, or anything else to cancel: ")
+        if confirm.strip() != "APPLY":
+            print("Cancelled — nothing imported.")
+            return 0
+        new_session = None
+        if args.new_session:
+            new_session = {
+                "template_group": (args.template_group
+                                   if args.template_group is not None
+                                   else settings.get("template_group",
+                                                     "")),
+                "template_name": (args.template
+                                  if args.template is not None
+                                  else settings.get("template_name",
+                                                    "JG Mix Template")),
+                "session_name": args.new_session,
+                "location": (args.session_location
+                             if args.session_location is not None
+                             else settings.get("last_session_location",
+                                               "") or str(Path.cwd())),
+            }
+            update_settings(
+                template_name=new_session["template_name"],
+                template_group=new_session["template_group"],
+                last_session_location=new_session["location"])
+        result = execute(items, cfg, ffmpeg_cmd,
+                         new_session=new_session)
+        if result["failed"]:
+            print(f"\nPartial import: {len(result['imported'])} "
+                  f"imported, {len(result['failed'])} failed.")
+            return 1
         return 0
-    execute(items, cfg, ffmpeg_cmd)
-    return 0
+    finally:
+        if zip_tmpdir is not None:
+            shutil.rmtree(zip_tmpdir, ignore_errors=True)
 
 
 if __name__ == "__main__":
