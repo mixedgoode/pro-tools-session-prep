@@ -2,20 +2,33 @@
 """
 prep_gui.py — minimal GUI for the Pro Tools stem importer.
 
-What it does, and only this:
-  1. Pick a stems folder.
+What it does:
+  1. Pick a stems folder — or a .zip of stems (extracted and scanned
+     in one step). The last folder is remembered and prefilled.
   2. Show a preview table: file, track name, action (import stereo /
      import mono / L/R pair -> 1 stereo / dual-mono -> mono), sample
      rate, and notes. Problems (silent files, unreadable files, pair
      sides with different content on both channels) are flagged in
      red and must be resolved (Skip / Import as-is) before APPLY.
+     Level warnings (clipped / very quiet / silent) show in the
+     notes column — warnings only. "Check against open session"
+     marks tracks that already exist in the open session (warning
+     only, never auto-skips).
   3. APPLY imports the confirmed files into the open Pro Tools
      session (Copy + ConvertAudio, session rate) — nothing imports
-     before APPLY.
+     before APPLY. Optionally creates a fresh session from a Pro
+     Tools template first ("JG Mix Template" by default — the name
+     is editable and remembered, so the app works with any
+     template). The import runs in a background thread with a
+     progress bar; the window stays responsive.
+  4. "Undo last import" deletes exactly the tracks from the latest
+     import report, only in the matching session.
 
 It does NOT classify, route, color, or move tracks — the SoundFlow
 script owns folder filing, routing, and coloring. No audio
 classification of any kind (no spectral analysis, no librosa).
+The app never assumes anything about the template's contents — it
+only needs the template's NAME to create a session from it.
 
 Structure (for headless testing): the pure preview pipeline lives in
 prep_session.py (scan_stems -> analyze_items -> print_plan), and the
@@ -23,16 +36,23 @@ GUI's preview_results() reuses the same functions — the preview you
 see in the GUI is exactly the preview the CLI shows. The GUI adds
 only the window, the buttons, and problem resolution.
 
+Settings (last stems folder, template name/group, session location)
+persist in ~/.goode_prep_settings.json — NOT inside the git
+checkout, so `git pull` never touches them.
+
 USAGE
   python3 prep_gui.py
-  * Choose the stems folder -> preview appears.
+  * Choose the stems folder (or .zip) -> preview appears.
   * Resolve any red problem rows (Skip / Import as-is).
   * Click "APPLY — import into Pro Tools" to run the import.
 """
 
 from __future__ import annotations
 
+import queue
+import shutil
 import sys
+import threading
 import traceback
 from pathlib import Path
 
@@ -92,6 +112,25 @@ class PrepApp:
         self.stems_dir: Path | None = None
         self.items: list[ps.ImportItem] = []
         self.ffmpeg_src = "unknown"
+        # Remembered settings (feature 9) — home dir, not the repo.
+        self.settings = ps.load_settings()
+        # Temp dir when the source is a .zip (feature 1): kept alive
+        # until the import finishes, then deleted.
+        self._zip_tmpdir: Path | None = None
+        self._zip_source: Path | None = None
+        # Background work (feature 11): the worker thread only puts
+        # messages on this queue; widgets are touched from the main
+        # thread via _poll_tasks(). Tkinter is not thread-safe.
+        self._task_queue: queue.Queue = queue.Queue()
+        self._polling = False
+        # Background tasks in flight (import / session check / undo).
+        # The poll loop keeps running while this is > 0 — it must NOT
+        # stop just because the queue is momentarily empty, or a
+        # result posted a second later is never picked up and the
+        # window sits on "Checking…" forever.
+        self._active_tasks = 0
+        self._importing = False
+        self._session_name_edited = False
         try:
             self.cfg = load_config()
             _cmd, self.ffmpeg_src = ps.resolve_ffmpeg(
@@ -103,6 +142,17 @@ class PrepApp:
             return
         self._build_ui()
         self._refresh_apply_state()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        # Prefill the remembered folder and preview it (feature 9).
+        remembered = self.settings.get("last_stems_folder", "")
+        if remembered:
+            path = Path(remembered)
+            if path.is_dir() or (path.is_file()
+                                 and path.suffix.lower() == ".zip"):
+                self._set_source(path)
+            else:
+                self.folder_label.config(
+                    text=f"Last folder not found: {remembered}")
 
     # -- UI ---------------------------------------------------------------
 
@@ -115,9 +165,68 @@ class PrepApp:
         top.pack(fill=tk.X, **pad)
         ttk.Button(top, text="Choose stems folder…",
                    command=self._on_choose_folder).pack(side=tk.LEFT)
+        ttk.Button(top, text="Choose .zip…",
+                   command=self._on_choose_zip).pack(side=tk.LEFT,
+                                                     padx=4)
+        ttk.Button(top, text="Check against open session",
+                   command=self._on_check_session).pack(side=tk.LEFT,
+                                                        padx=4)
         self.folder_label = ttk.Label(top, text="No folder selected",
                                       foreground="gray")
         self.folder_label.pack(side=tk.LEFT, padx=8)
+
+        # New session from template (feature 10). Template-agnostic:
+        # the app only needs the template's NAME — nothing about its
+        # folders, buses, or tracks is assumed anywhere.
+        ns = ttk.LabelFrame(main, text="New session from template "
+                                       "(optional)")
+        ns.pack(fill=tk.X, **pad)
+        self.new_session_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            ns, text="Create a new session from a template, then "
+                     "import into it",
+            variable=self.new_session_var,
+            command=self._on_new_session_toggle).pack(
+                anchor=tk.W, padx=6, pady=2)
+        grid = ttk.Frame(ns)
+        grid.pack(fill=tk.X, padx=6, pady=2)
+        ttk.Label(grid, text="Session name:").grid(
+            row=0, column=0, sticky=tk.W, padx=4, pady=2)
+        self.session_name_entry = ttk.Entry(grid, width=40)
+        self.session_name_entry.grid(row=0, column=1, sticky=tk.EW,
+                                     padx=4, pady=2)
+        self.session_name_entry.bind(
+            "<Key>", lambda _e: self._mark_session_name_edited())
+        ttk.Label(grid, text="Template:").grid(
+            row=1, column=0, sticky=tk.W, padx=4, pady=2)
+        self.template_entry = ttk.Entry(grid, width=40)
+        self.template_entry.grid(row=1, column=1, sticky=tk.EW,
+                                 padx=4, pady=2)
+        self.template_entry.insert(
+            0, self.settings.get("template_name", "JG Mix Template"))
+        ttk.Label(grid, text="Template group:").grid(
+            row=2, column=0, sticky=tk.W, padx=4, pady=2)
+        self.template_group_entry = ttk.Entry(grid, width=40)
+        self.template_group_entry.grid(row=2, column=1, sticky=tk.EW,
+                                       padx=4, pady=2)
+        self.template_group_entry.insert(
+            0, self.settings.get("template_group", ""))
+        ttk.Label(grid, text="Save in:").grid(
+            row=3, column=0, sticky=tk.W, padx=4, pady=2)
+        self.location_entry = ttk.Entry(grid, width=40)
+        self.location_entry.grid(row=3, column=1, sticky=tk.EW,
+                                 padx=4, pady=2)
+        self.location_entry.insert(
+            0, self.settings.get("last_session_location", ""))
+        self.location_btn = ttk.Button(
+            grid, text="Choose…", command=self._on_choose_location)
+        self.location_btn.grid(row=3, column=2, padx=4, pady=2)
+        grid.columnconfigure(1, weight=1)
+        self._new_session_widgets = [
+            self.session_name_entry, self.template_entry,
+            self.template_group_entry, self.location_entry,
+            self.location_btn]
+        self._on_new_session_toggle()
 
         columns = ("file", "track", "action", "rate", "notes")
         self.tree = ttk.Treeview(main, columns=columns,
@@ -135,6 +244,7 @@ class PrepApp:
         self.tree.pack(fill=tk.BOTH, expand=True, **pad)
         self.tree.tag_configure("problem", foreground="red")
         self.tree.tag_configure("skipped", foreground="gray")
+        self.tree.tag_configure("insession", foreground="#cc7a00")
 
         problem_bar = ttk.Frame(main)
         problem_bar.pack(fill=tk.X, **pad)
@@ -155,8 +265,22 @@ class PrepApp:
                                 justify=tk.LEFT, foreground="gray")
         self.detail.pack(fill=tk.X, **pad)
 
+        progress_frame = ttk.Frame(main)
+        progress_frame.pack(fill=tk.X, **pad)
+        self.progress = ttk.Progressbar(progress_frame, orient=tk.HORIZONTAL,
+                                        mode="determinate", maximum=100,
+                                        value=0)
+        self.progress.pack(fill=tk.X, side=tk.LEFT, expand=True)
+        self.progress_label = ttk.Label(progress_frame, text="",
+                                        foreground="gray")
+        self.progress_label.pack(side=tk.LEFT, padx=8)
+
         bottom = ttk.Frame(main)
         bottom.pack(fill=tk.X, **pad)
+        self.undo_btn = ttk.Button(
+            bottom, text="Undo last import…",
+            command=self._on_undo_last)
+        self.undo_btn.pack(side=tk.LEFT)
         self.apply_btn = ttk.Button(
             bottom, text="APPLY — import into Pro Tools",
             command=self._on_apply, state=tk.DISABLED)
@@ -168,16 +292,84 @@ class PrepApp:
                   foreground="gray", wraplength=520,
                   justify=tk.LEFT).pack(side=tk.LEFT)
 
-    # -- preview ------------------------------------------------------------
+    def _on_new_session_toggle(self) -> None:
+        state = tk.NORMAL if self.new_session_var.get() \
+            else tk.DISABLED
+        for widget in self._new_session_widgets:
+            widget.config(state=state)
+
+    def _set_entry_text(self, entry: ttk.Entry, text: str) -> None:
+        """Set an entry's text even when it is disabled (insert/delete
+        on a disabled Entry are silently ignored by Tk, so prefill
+        would vanish without this)."""
+        was_disabled = str(entry["state"]) == tk.DISABLED
+        if was_disabled:
+            entry.config(state=tk.NORMAL)
+        entry.delete(0, tk.END)
+        entry.insert(0, text)
+        if was_disabled:
+            entry.config(state=tk.DISABLED)
+
+    def _mark_session_name_edited(self) -> None:
+        self._session_name_edited = True
+
+    # -- source selection (folder / zip, feature 1) ------------------------
+
+    def _set_source(self, source: Path) -> None:
+        """Accept a stems folder or a .zip; resolve it, remember it,
+        prefill the session name, and refresh the preview."""
+        try:
+            stems_dir, tmpdir = ps.resolve_stems_source(source)
+        except (FileNotFoundError, ValueError) as exc:
+            messagebox.showerror("No stems", str(exc))
+            return
+        self._cleanup_zip_tmpdir()
+        self._zip_tmpdir = tmpdir
+        self._zip_source = source if tmpdir is not None else None
+        self.stems_dir = stems_dir
+        self.folder_label.config(
+            text=(f"{source} (zip — extracted)"
+                  if tmpdir is not None else str(source)))
+        ps.update_settings(last_stems_folder=str(source))
+        self.settings["last_stems_folder"] = str(source)
+        # Prefill the new-session name from the folder (or zip) name
+        # — unless Josh already typed his own.
+        if not self._session_name_edited:
+            base = (source.stem if tmpdir is not None
+                    else source.name)
+            self._set_entry_text(
+                self.session_name_entry,
+                ps.sanitize_session_name(base))
+        self._refresh_preview()
+
+    def _cleanup_zip_tmpdir(self) -> None:
+        if self._zip_tmpdir is not None:
+            shutil.rmtree(self._zip_tmpdir, ignore_errors=True)
+            self._zip_tmpdir = None
+            self._zip_source = None
 
     def _on_choose_folder(self) -> None:
-        folder = filedialog.askdirectory(
-            title="Choose stems folder")
+        folder = filedialog.askdirectory(title="Choose stems folder")
         if not folder:
             return
-        self.stems_dir = Path(folder)
-        self.folder_label.config(text=folder)
-        self._refresh_preview()
+        self._set_source(Path(folder))
+
+    def _on_choose_zip(self) -> None:
+        path = filedialog.askopenfilename(
+            title="Choose stems .zip",
+            filetypes=[("Zip files", "*.zip"), ("All files", "*.*")])
+        if not path:
+            return
+        self._set_source(Path(path))
+
+    def _on_choose_location(self) -> None:
+        folder = filedialog.askdirectory(
+            title="Where should the new session be saved?")
+        if not folder:
+            return
+        self._set_entry_text(self.location_entry, folder)
+
+    # -- preview ------------------------------------------------------------
 
     def _refresh_preview(self) -> None:
         if self.stems_dir is None or self.cfg is None:
@@ -195,28 +387,33 @@ class PrepApp:
         self._update_detail()
         self._refresh_apply_state()
 
+    def _row_tag(self, r: ps.ImportItem) -> str:
+        if r.status == "problem":
+            return "problem"
+        if r.status == "skipped":
+            return "skipped"
+        if r.in_session:
+            return "insession"
+        return ""
+
     def _populate_tree(self) -> None:
         for row in self.tree.get_children():
             self.tree.delete(row)
         for r in self.items:
-            tag = ("problem" if r.status == "problem"
-                   else "skipped" if r.status == "skipped" else "")
             sr = (f"{r.sample_rate // 1000}k" if r.sample_rate
                   else ("-" if self.ffmpeg_src != "missing"
                       else "ffmpeg missing"))
             self.tree.insert("", tk.END, iid=str(r.path), values=(
                 r.rel_path or r.path.name, r.track_name, r.action,
-                sr, r.reason), tags=(tag,))
+                sr, ps.display_notes(r)), tags=(self._row_tag(r),))
 
     def _refresh_row(self, r: ps.ImportItem) -> None:
-        tag = ("problem" if r.status == "problem"
-               else "skipped" if r.status == "skipped" else "")
         sr = (f"{r.sample_rate // 1000}k" if r.sample_rate
               else ("-" if self.ffmpeg_src != "missing"
                   else "ffmpeg missing"))
         self.tree.item(str(r.path), values=(
             r.rel_path or r.path.name, r.track_name, r.action, sr,
-            r.reason), tags=(tag,))
+            ps.display_notes(r)), tags=(self._row_tag(r),))
 
     def _update_detail(self) -> None:
         if not self.items:
@@ -229,6 +426,7 @@ class PrepApp:
                       if r.status == "skipped")
         problems = sum(1 for r in self.items
                        if r.status == "problem")
+        in_session = sum(1 for r in self.items if r.in_session)
         pairs = sum(1 for r in self.items
                     if r.pair_with and r.pair_side == "l"
                     and r.status == "ok")
@@ -236,20 +434,26 @@ class PrepApp:
               if self.ffmpeg_src != "missing"
               else "ffmpeg MISSING — channel checks skipped, "
                    "everything imports as-is")
-        self.detail.config(
-            text=(f"{len(self.items)} file(s): {ok} to import "
-                  f"({pairs} L/R pair(s) combined), {combined} "
-                  f"combined into pairs, {skipped} skipped, "
-                  f"{problems} problem(s). {ff}. "
-                  f"Files convert to the session sample rate on "
-                  f"import (Pro Tools ConvertAudio)."))
+        text = (f"{len(self.items)} file(s): {ok} to import "
+                f"({pairs} L/R pair(s) combined), {combined} "
+                f"combined into pairs, {skipped} skipped, "
+                f"{problems} problem(s). {ff}. "
+                f"Files convert to the session sample rate on "
+                f"import (Pro Tools ConvertAudio).")
+        if in_session:
+            text += (f" {in_session} track(s) already in the open "
+                     f"session (orange) — check before re-importing.")
+        self.detail.config(text=text)
 
     def _refresh_apply_state(self) -> None:
         problems = any(r.status == "problem" for r in self.items)
         any_importable = any(r.status == "ok" for r in self.items)
         state = (tk.NORMAL if self.items and not problems
-                 and any_importable else tk.DISABLED)
+                 and any_importable and not self._importing
+                 else tk.DISABLED)
         self.apply_btn.config(state=state)
+        self.undo_btn.config(
+            state=tk.DISABLED if self._importing else tk.NORMAL)
 
     # -- problem resolution ---------------------------------------------------
 
@@ -299,7 +503,174 @@ class PrepApp:
         self._update_detail()
         self._refresh_apply_state()
 
-    # -- apply ------------------------------------------------------------------
+    # -- already-in-session check (feature 7) ---------------------------------
+
+    def _on_check_session(self) -> None:
+        if not self.items:
+            messagebox.showinfo("Nothing to check",
+                                "Choose a stems folder first so there "
+                                "is a preview to compare.")
+            return
+        self.progress_label.config(text="Checking open session…")
+        self._start_task()
+        threading.Thread(target=self._check_session_worker,
+                         daemon=True).start()
+
+    def _check_session_worker(self) -> None:
+        try:
+            session_name, tracks, err = ps.get_open_session_tracks()
+            if err is not None:
+                self._task_queue.put(("session_check_error", err))
+                return
+            flagged = ps.mark_already_in_session(self.items,
+                                                 tracks or [])
+            self._task_queue.put(("session_check_done", session_name,
+                                  flagged))
+        except BaseException:
+            # BaseException (not just Exception): a worker thread
+            # dying silently would leave the window stuck on
+            # "Checking…" forever — always report back.
+            self._task_queue.put(("session_check_error",
+                                  traceback.format_exc()))
+
+    # -- undo last import (feature 8) ------------------------------------------
+
+    def _on_undo_last(self) -> None:
+        found = ps.find_latest_report()
+        if found is None:
+            messagebox.showinfo("Nothing to undo",
+                                "No import report found — nothing has "
+                                "been imported yet.")
+            return
+        _path, report = found
+        tracks = [e.get("track") for e in report.get("imported", [])
+                  if e.get("track")]
+        shown = tracks[:30]
+        listing = "\n".join(f"  - {t}" for t in shown)
+        if len(tracks) > 30:
+            listing += f"\n  …and {len(tracks) - 30} more"
+        confirm = messagebox.askokcancel(
+            "Undo last import",
+            f"Delete exactly these {len(tracks)} track(s) from the "
+            f"currently open session?\n\n"
+            f"Report session: {report.get('session', '?')}\n"
+            f"Imported: {report.get('generated_at', '?')}\n\n"
+            f"{listing}\n\n"
+            "Only these tracks are deleted, and only if the open "
+            "session matches the report's session.")
+        if not confirm:
+            return
+        self.progress_label.config(text="Undoing last import…")
+        self._start_task()
+        threading.Thread(target=self._undo_worker, args=(report,),
+                         daemon=True).start()
+
+    def _undo_worker(self, report: dict) -> None:
+        try:
+            result = ps.undo_import_from_report(report)
+            self._task_queue.put(("undo_done", result))
+        except BaseException:
+            self._task_queue.put(("undo_error", traceback.format_exc()))
+
+    # -- background-task plumbing (feature 11) ---------------------------------
+
+    def _start_task(self) -> None:
+        """A background thread is starting: count it and make sure
+        the poll loop is running to pick up its result."""
+        self._active_tasks += 1
+        if not self._polling:
+            self._polling = True
+            self.root.after(100, self._poll_tasks)
+
+    def _poll_tasks(self) -> None:
+        try:
+            while True:
+                msg = self._task_queue.get_nowait()
+                self._handle_task_message(msg)
+        except queue.Empty:
+            pass
+        if self._active_tasks > 0 or not self._task_queue.empty():
+            self.root.after(100, self._poll_tasks)
+        else:
+            self._polling = False
+
+    def _handle_task_message(self, msg: tuple) -> None:
+        kind = msg[0]
+        # Terminal messages end one background task; progress
+        # messages do not.
+        if kind in ("import_done", "import_error",
+                    "session_check_done", "session_check_error",
+                    "undo_done", "undo_error"):
+            self._active_tasks = max(0, self._active_tasks - 1)
+        if kind == "progress":
+            _kind, phase, done, total, text = msg
+            self.progress.config(maximum=max(total, 1), value=done)
+            self.progress_label.config(text=f"{phase}: {text}")
+        elif kind == "import_done":
+            _kind, result = msg
+            self._importing = False
+            self._finish_import(result)
+        elif kind == "import_error":
+            _kind, text = msg
+            self._importing = False
+            self.progress.config(value=0)
+            self.progress_label.config(text="")
+            self._refresh_apply_state()
+            messagebox.showerror("Import failed", text)
+        elif kind == "session_check_done":
+            _kind, session_name, flagged = msg
+            self.progress_label.config(text="")
+            self._populate_tree()
+            self._update_detail()
+            if flagged:
+                messagebox.showinfo(
+                    "Session check",
+                    f"{flagged} track(s) in the preview already "
+                    f"exist in '{session_name}' (orange). They are "
+                    f"warnings only — APPLY will still import them "
+                    f"unless you skip them.")
+            else:
+                messagebox.showinfo(
+                    "Session check",
+                    f"No preview track already exists in "
+                    f"'{session_name}'.")
+        elif kind == "session_check_error":
+            _kind, err = msg
+            self.progress_label.config(text="")
+            messagebox.showwarning("Session check unavailable", err)
+        elif kind == "undo_done":
+            _kind, result = msg
+            self.progress_label.config(text="")
+            self._show_undo_result(result)
+        elif kind == "undo_error":
+            _kind, text = msg
+            self.progress_label.config(text="")
+            messagebox.showerror("Undo failed", text)
+
+    def _show_undo_result(self, result: dict) -> None:
+        if result["error"]:
+            messagebox.showerror("Undo refused", result["error"])
+            return
+        parts = []
+        if result["deleted"]:
+            parts.append(f"Deleted {len(result['deleted'])} track(s) "
+                         f"from '{result['session']}':\n"
+                         + "\n".join(f"  - {t}"
+                                     for t in result["deleted"]))
+        if result["missing"]:
+            parts.append(f"{len(result['missing'])} already gone or "
+                         f"could not be deleted:\n"
+                         + "\n".join(f"  - {t}"
+                                     for t in result["missing"]))
+        if result["still_present"]:
+            parts.append("WARNING — still in the session, delete by "
+                         "hand:\n"
+                         + "\n".join(f"  - {t}" for t in
+                                     result["still_present"]))
+        messagebox.showinfo("Undo complete",
+                            "\n\n".join(parts) or "Nothing to delete.")
+
+    # -- apply (feature 11: background thread + progress) ------------------------
 
     def _on_apply(self) -> None:
         if self.cfg is None or self.stems_dir is None:
@@ -310,40 +681,135 @@ class PrepApp:
                 "Resolve the red problem rows first (Skip or "
                 "Import as-is).")
             return
+        count = sum(1 for r in self.items if r.status == "ok")
+        new_session = None
+        if self.new_session_var.get():
+            session_name = ps.sanitize_session_name(
+                self.session_name_entry.get().strip())
+            if not session_name:
+                messagebox.showwarning(
+                    "Session name needed",
+                    "Type a name for the new session first.")
+                return
+            location = self.location_entry.get().strip()
+            if not location:
+                messagebox.showwarning(
+                    "Save location needed",
+                    "Choose where the new session should be saved.")
+                return
+            new_session = {
+                "template_group":
+                    self.template_group_entry.get(),
+                "template_name":
+                    self.template_entry.get().strip()
+                    or "JG Mix Template",
+                "session_name": session_name,
+                "location": location,
+            }
+            ps.update_settings(
+                template_name=new_session["template_name"],
+                template_group=new_session["template_group"],
+                last_session_location=location)
+            self.settings.update({
+                "template_name": new_session["template_name"],
+                "template_group": new_session["template_group"],
+                "last_session_location": location})
+            detail = (f"Create a new session '{session_name}' from "
+                      f"template '{new_session['template_name']}'"
+                      + (f" (group "
+                         f"'{new_session['template_group']}')"
+                         if new_session["template_group"] else "")
+                      + f" in {location}, then import {count} "
+                      f"file(s) into it?")
+        else:
+            detail = (f"Import {count} file(s) into the open Pro "
+                      f"Tools session?")
         confirm = messagebox.askokcancel(
             "Import into Pro Tools",
-            f"Import {sum(1 for r in self.items if r.status == 'ok')} "
-            f"file(s) into the open Pro Tools session?\n\n"
-            "Files are imported with Copy + ConvertAudio (session "
-            "sample rate). Nothing else changes in the session — "
-            "folder filing, routing and coloring are done by the "
-            "SoundFlow script afterwards.")
+            detail + "\n\nFiles are imported with Copy + "
+            "ConvertAudio (session sample rate). Nothing else "
+            "changes in the session — folder filing, routing and "
+            "coloring are done by the SoundFlow script afterwards.")
         if not confirm:
             return
+        self._importing = True
+        self._refresh_apply_state()
+        self.progress.config(maximum=100, value=0)
+        self.progress_label.config(text="Starting import…")
+        items = list(self.items)
+        cfg = self.cfg
+        self._start_task()
+        threading.Thread(
+            target=self._import_worker,
+            args=(items, cfg, new_session), daemon=True).start()
+
+    def _import_worker(self, items, cfg, new_session) -> None:
+        """Runs in a background thread: never touches widgets, only
+        puts messages on the queue (progress callback -> queue)."""
         try:
-            ffmpeg_cmd, _src = ps.resolve_ffmpeg(
-                self.cfg.ffmpeg_path)
-            ps.execute(self.items, self.cfg, ffmpeg_cmd)
+            ffmpeg_cmd, _src = ps.resolve_ffmpeg(cfg.ffmpeg_path)
+
+            def progress(phase, done, total, message):
+                self._task_queue.put(("progress", phase, done, total,
+                                      message))
+
+            result = ps.execute(items, cfg, ffmpeg_cmd,
+                                progress=progress,
+                                new_session=new_session)
+            self._task_queue.put(("import_done", result))
         except SystemExit as exc:
-            if exc.code not in (0, None):
-                messagebox.showerror(
-                    "Import failed",
+            # ps.execute exits (non-zero) on hard failures — surface
+            # the message instead of a bare exit code. The details
+            # are already printed to the terminal by prep_session.
+            if exc.code in (0, None):
+                self._task_queue.put(("import_done",
+                                      {"imported": [], "failed": [],
+                                       "report_path": None}))
+            else:
+                self._task_queue.put((
+                    "import_error",
                     "The import did not complete — see the terminal "
-                    "for details.")
-            return
+                    "for details."))
         except Exception:
-            messagebox.showerror("Import failed",
-                                 traceback.format_exc())
-            return
-        messagebox.showinfo(
-            "Import complete",
-            "Done. Run the SoundFlow script "
-            "'Prep_Selected_Tracks__Classify_Move_Route_Color.js' "
-            "on the imported tracks to file, route and color them.")
+            self._task_queue.put(("import_error",
+                                  traceback.format_exc()))
+
+    def _finish_import(self, result: dict) -> None:
+        imported = result.get("imported", [])
+        failed = result.get("failed", [])
+        self.progress.config(value=0)
+        self.progress_label.config(text="")
+        # The stems are copied into the session now — the extracted
+        # zip (if any) is no longer needed.
+        self._cleanup_zip_tmpdir()
+        self._refresh_apply_state()
+        if failed:
+            messagebox.showwarning(
+                "Import partially failed",
+                f"{len(imported)} file(s) imported, {len(failed)} "
+                f"failed:\n"
+                + "\n".join(f"  - {r.track_name}: {msg}"
+                            for r, msg in failed)
+                + "\n\nThe imported files are in the session; check "
+                  "the failed ones and re-run if needed.")
+        else:
+            messagebox.showinfo(
+                "Import complete",
+                f"Done — {len(imported)} file(s) imported. Run the "
+                "SoundFlow script "
+                "'Prep_Selected_Tracks__Classify_Move_Route_Color.js' "
+                "on the imported tracks to file, route and color "
+                "them.")
         self.items = []
         self._populate_tree()
         self._update_detail()
         self._refresh_apply_state()
+
+    # -- close -------------------------------------------------------------------
+
+    def _on_close(self) -> None:
+        self._cleanup_zip_tmpdir()
+        self.root.destroy()
 
 
 def main() -> None:
