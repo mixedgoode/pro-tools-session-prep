@@ -73,7 +73,10 @@ local function attr(el, name)
 end
 
 local function titleOf(el)
-    return attr(el, "AXTitle") or attr(el, "AXDescription") or ""
+    -- Pro Tools pads some titles with a trailing space
+    -- (e.g. "Master - Master Track ") — trim, or exact matches fail.
+    local t = attr(el, "AXTitle") or attr(el, "AXDescription") or ""
+    return t:gsub("^%s+", ""):gsub("%s+$", "")
 end
 
 local function findWindow(ax, pattern)
@@ -390,20 +393,23 @@ function goode.diagnose()
         add("No Edit window found.")
         return table.concat(lines, "\n")
     end
-    add("\nEDIT WINDOW — first 12 track groups (role / title):")
+    add("\nEDIT WINDOW — track groups (role / title), up to 15:")
     local n = 0
     walk(edit, function(el)
         local role = attr(el, "AXRole")
         if role == "AXGroup" or role == "AXRow" then
             local t = titleOf(el)
-            if t ~= "" then
+            -- Track rows look like "KICK - Audio Track"; skip the
+            -- toolbar clusters ("Edit Mode Cluster", ...).
+            if t:find(" %- ") then
                 n = n + 1
-                if n <= 12 then add("  [" .. role .. "] " .. t) end
-                if n == 12 then return true end
+                if n <= 15 then add("  [" .. role .. "] " .. t) end
+                if n == 15 then return true end
             end
         end
         return false
     end)
+    if n == 0 then add("  (none found)") end
     -- Children of the first audio track group: what can we right-click?
     local firstGroup = nil
     walk(edit, function(el)
