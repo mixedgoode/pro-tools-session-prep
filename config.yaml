@@ -32,3 +32,20 @@ filename_cleanup:
 pair_detection:
   mode: "stereo"
   ffmpeg_path: "ffmpeg"
+
+# ---- Level warnings (preview notes only) ----
+# The probe already measures each file's per-channel peak (linear
+# 0..1). The loudest channel is compared with these thresholds and
+# the preview notes the result — a warning, never a block, never a
+# decision change. For an L/R pair each side is warned on its own
+# peaks, so a clipped side is flagged even when its partner is fine.
+#   clipped_peak: peak at/above this is flagged CLIPPED (0.999 is
+#     about -0.01 dBFS — essentially full scale).
+#   quiet_peak:   peak below this is flagged very quiet (0.01 is
+#     about -40 dBFS).
+#   silent_peak:  peak below this is flagged silent (0.0001 is
+#     about -80 dBFS — no audible signal).
+level_warnings:
+  clipped_peak: 0.999
+  quiet_peak: 0.01
+  silent_peak: 0.0001
