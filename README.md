@@ -277,18 +277,25 @@ joins no group. **Sends are left alone** (Dec 2, per Josh).
    `timeout 300 python3 prep_session.py ...` or watch for dialogs.
 3. **Signal-path ids**: Dec 2, 2026 — bus NAME rejected ("Signal
    path with ID 'DRUMS BUS' was not found") and the bus track's own
-   id rejected too. But the ids ARE recoverable from the template
+   id rejected too. The ids ARE recoverable from the template
    `.ptx`: `path_ids.json` (22 of 38 buses so far) holds GUIDs
    extracted from the file's I/O Setup section, cross-validated for
    DRUMS BUS by a second, independent record in the same file
-   (`{00000000-2a000000-7d5ee2db-e448dd62}`). The probe tries that id
-   first for `--output-test`. If it works live, wire the map into
-   `_execute_import` (set each stem's output to its folder's bus by
-   id) and extract the remaining 16 buses (LD VOX BUS, SENT EFX,
-   EFX BUS, PIANOS, SYNTHS 1/2, TRANSITIONS, VOX CHOPS, DUBS,
-   HARMS, ADLIBS, BGV 1–3, SENT VFX, MIX BUS — no I/O-region record
-   found for them yet). NOTE: ids come from the template file, so a
-   session built from a *different* template would need its own map.
+   (`{00000000-2a000000-7d5ee2db-e448dd62}`). **Tested live Dec 2,
+   ~9:52pm PT and REJECTED** — "Signal path with ID
+   '{00000000-2a000000-7d5ee2db-e448dd62}' was not found". So the
+   extracted value is either the wrong 8 bytes, or paths use a
+   different GUID prefix/format than tracks. Untested hypotheses: a
+   different second GUID group for paths, the raw 8-byte hex with no
+   braces/prefix, or a different byte window in the .ptx. Until one
+   lands, outputs stay manual (Option+Shift-set per bus). If it
+   works live, wire the map into `_execute_import` (set each stem's
+   output to its folder's bus by id) and extract the remaining 16
+   buses (LD VOX BUS, SENT EFX, EFX BUS, PIANOS, SYNTHS 1/2,
+   TRANSITIONS, VOX CHOPS, DUBS, HARMS, ADLIBS, BGV 1–3, SENT VFX,
+   MIX BUS — no I/O-region record found for them yet). NOTE: ids come
+   from the template file, so a session built from a *different*
+   template would need its own map.
 4. **Folder-move / group fallback**: if manual dragging gets old, the
    fallback is free UI automation (Hammerspoon + Accessibility) to
    drag tracks into folders and set group membership. Not written yet
