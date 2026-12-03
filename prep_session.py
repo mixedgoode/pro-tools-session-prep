@@ -79,17 +79,28 @@ USAGE
   python3 prep_session.py /path/to/stems [--config config.yaml]
                                         [--aliases aliases.yaml]
                                         [--audio-analysis]
+                                        [--no-spectral-analysis]
                                         [--dry-run]
   * Preview first, always. Type APPLY at the prompt to execute.
-  * --audio-analysis enables the librosa stub (best-effort, see below).
+  * Spectral analysis (numpy, analyze_stems.py) runs automatically on
+    unclear stems only — unmatched, tied, or low-confidence names.
+    A clear name always wins; audio can only rescue/override at
+    >= 0.80 or break a tie at >= 0.70, and every audio-assisted row
+    stays flagged for review in the preview. --no-spectral-analysis
+    turns it off (name-only). The verdicts are written to
+    audio_analysis.json next to the stems AND copied to
+    ~/Downloads/pro-tools-session-prep/audio_analysis.json, where
+    the SoundFlow v3 prep script reads them.
+  * --audio-analysis enables the librosa stub (best-effort, see below)
+    for the manual 'audio' option in the preview prompt.
   * --dry-run stops after the preview (no Pro Tools connection).
 
 REQUIREMENTS
-  pip install py-ptsl==602.0.1 pyyaml
+  pip install py-ptsl==602.0.1 pyyaml numpy
   ffmpeg for L/R stereo pairs: system ffmpeg (brew install ffmpeg),
   or pip install imageio-ffmpeg — its static binary is bundled in
   the packaged .app, so the app needs no separate ffmpeg install.
-  Optional (audio analysis only): pip install librosa
+  Optional (manual 'audio' prompt only): pip install librosa
   Pro Tools 2022.12+ Studio/Ultimate with scripting enabled, session open.
 """
 
@@ -97,6 +108,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import json
 import os
 import re
 import shutil
@@ -113,6 +125,17 @@ DEFAULT_ALIASES = SCRIPT_DIR / "aliases.yaml"
 
 AUDIO_EXTS = {".wav", ".aif", ".aiff", ".mp3"}
 AUDIO_ANALYSIS_CONFIDENCE = 0.70  # below this, analysis results are ignored
+
+# Spectral analysis (numpy, via analyze_stems.py) — mirrors the
+# SoundFlow v3 script's rules: a clear name always wins; audio only
+# rescues an unmatched name or overrides a low-confidence default at
+# >= 0.80, and only breaks a keyword tie at >= 0.70 (and only to a
+# folder that was already tied).
+SPECTRAL_OVERRIDE_MIN = 0.80
+SPECTRAL_TIEBREAK_MIN = 0.70
+# Where the SoundFlow v3 prep script looks first for audio_analysis.json.
+SOUNDFLOW_ANALYSIS_DIR = Path.home() / "Downloads" / "pro-tools-session-prep"
+SOUNDFLOW_ANALYSIS_PATH = SOUNDFLOW_ANALYSIS_DIR / "audio_analysis.json"
 
 # ---------------------------------------------------------------------------
 # Config loading
@@ -229,6 +252,11 @@ class MatchResult:
         # True when the folder is a low-confidence default: routed, but
         # the user must confirm or move it in the preview before import.
         self.needs_review: bool = False
+        # True only when the folder came from a spectral audio verdict
+        # (rescue / override / tie-break). Keeping such a row in the
+        # preview saves it to aliases.yaml, like the manual 'audio'
+        # flow does — the folder was earned by the audio, not the name.
+        self.audio_suggested: bool = False
 
     def apply_folder(self, cfg: PrepConfig):
         if self.folder:
@@ -562,6 +590,180 @@ def classify_by_audio(path: Path, threshold: float = AUDIO_ANALYSIS_CONFIDENCE):
 
 
 # ---------------------------------------------------------------------------
+# Spectral analysis (numpy, analyze_stems.py) — automatic, weak names only
+# ---------------------------------------------------------------------------
+
+def _load_analyzer():
+    """Import analyze_stems (numpy). Returns the module, or None.
+
+    Graceful by design: if numpy is missing (or analyze_stems.py
+    wasn't bundled into the .app), prints one clear line and the app
+    just runs name-only — never crashes the preview.
+    """
+    if str(SCRIPT_DIR) not in sys.path:
+        sys.path.insert(0, str(SCRIPT_DIR))
+    try:
+        import analyze_stems
+        return analyze_stems
+    except ImportError as exc:
+        if getattr(exc, "name", None) == "numpy":
+            print("  [audio analysis] numpy not installed — audio "
+                  "analysis skipped (pip install numpy to enable)")
+        elif getattr(exc, "name", None) == "analyze_stems":
+            print("  [audio analysis] analyze_stems.py not found — "
+                  "audio analysis skipped")
+        else:
+            print(f"  [audio analysis] unavailable ({exc}) — skipped")
+        return None
+
+
+def _write_analysis_json(payload: dict, path: Path) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+
+
+def _apply_spectral_verdict(r: MatchResult, verdict: dict,
+                            cfg: PrepConfig) -> None:
+    """Apply one analyzer verdict to a weak MatchResult, SoundFlow-v3
+    rules. Only ever called on files the name classifier left
+    unmatched, tied (ambiguous / conflict), or low-confidence —
+    clear name wins are never passed in. Every applied verdict stays
+    needs_review, so APPLY still waits for an explicit confirm."""
+    folder = verdict.get("folder")
+    family = verdict.get("family")
+    conf = verdict.get("confidence", 0.0)
+    note = verdict.get("note", "")
+
+    if r.status == "unmatched":
+        if folder and conf >= SPECTRAL_OVERRIDE_MIN:
+            r.folder = folder
+            r.status = "ok"
+            r.needs_review = True
+            r.audio_suggested = True
+            r.reason = (f"audio analysis suggests {folder} "
+                        f"(confidence {conf:.2f}; {note}) — confirm or "
+                        f"move before import")
+            r.apply_folder(cfg)
+        elif folder:
+            r.reason += (f" (audio suggested {folder}, {conf:.2f} — "
+                         f"below the {SPECTRAL_OVERRIDE_MIN:.2f} bar, "
+                         f"left alone)")
+        elif family == "vocal" and conf >= SPECTRAL_TIEBREAK_MIN:
+            r.reason += (f" (audio: vocal family, {conf:.2f} — not "
+                         f"specific enough to file)")
+        return
+
+    if r.status in ("ambiguous", "conflict"):
+        if folder and conf >= SPECTRAL_TIEBREAK_MIN \
+                and folder in r.alternatives:
+            r.folder = folder
+            r.status = "ok"
+            r.needs_review = True
+            r.audio_suggested = True
+            r.reason = (f"audio analysis breaks the tie: {folder} "
+                        f"(confidence {conf:.2f}; {note}) — confirm or "
+                        f"move before import")
+            r.apply_folder(cfg)
+        elif folder:
+            r.reason += (f" (audio suggested {folder}, {conf:.2f} — "
+                         f"not one of the tied folders, left alone)")
+        elif family == "vocal" and conf >= SPECTRAL_TIEBREAK_MIN:
+            r.reason += f" (audio: vocal family, {conf:.2f})"
+        return
+
+    # Low-confidence default (status ok + needs_review): audio may
+    # override it at >= 0.80, or confirm it (same folder / vocal
+    # family). The row stays flagged for review either way.
+    if r.needs_review:
+        if folder and conf >= SPECTRAL_OVERRIDE_MIN \
+                and folder != r.folder:
+            old = r.folder
+            r.folder = folder
+            r.audio_suggested = True
+            r.reason = (f"audio analysis overrides the low-confidence "
+                        f"default ({old} -> {folder}, confidence "
+                        f"{conf:.2f}; {note}) — confirm or move before "
+                        f"import")
+            r.apply_folder(cfg)
+        elif folder and folder == r.folder \
+                and conf >= SPECTRAL_TIEBREAK_MIN:
+            r.reason += f" (audio agrees: {folder}, {conf:.2f})"
+        elif family == "vocal" and conf >= SPECTRAL_TIEBREAK_MIN:
+            r.reason += (f" (audio confirms vocal family, "
+                         f"{conf:.2f})")
+        elif folder:
+            r.reason += (f" (audio suggested {folder}, {conf:.2f} — "
+                         f"below the {SPECTRAL_OVERRIDE_MIN:.2f} bar, "
+                         f"default kept)")
+
+
+def apply_spectral_analysis(results: list[MatchResult], cfg: PrepConfig,
+                            stems_dir: Path,
+                            enabled: bool = True) -> dict | None:
+    """Run the numpy spectral analyzer on the weak files only — the
+    ones the name classifier left unmatched, tied (ambiguous /
+    conflict), or low-confidence — and apply its verdicts the same
+    way the SoundFlow v3 script does. Clear name wins are never
+    analysed: a clear name always wins.
+
+    Returns the JSON payload dict that was written, or None when
+    nothing was analysed / numpy is missing. Writes
+    audio_analysis.json next to the stems folder AND a copy to
+    ~/Downloads/pro-tools-session-prep/audio_analysis.json (the first
+    path SoundFlow v3 checks), and prints both paths.
+    """
+    if not enabled:
+        return None
+    weak = [r for r in results
+            if r.status in ("unmatched", "ambiguous", "conflict")
+            or r.needs_review]
+    if not weak:
+        print("  [audio analysis] no unclear stems — nothing to analyse.")
+        return None
+    analyzer = _load_analyzer()
+    if analyzer is None:
+        return None
+    print(f"  [audio analysis] analysing {len(weak)} unclear stem(s) "
+          f"with spectral analysis (numpy)…")
+    tracks: dict[str, dict] = {}
+    for r in weak:
+        try:
+            verdict = analyzer.analyse_file(r.path)
+        except Exception as exc:  # one bad file must not kill the preview
+            print(f"  [audio analysis] {r.path.name}: skipped ({exc})")
+            continue
+        if verdict is None:
+            continue  # unreadable / unsupported format (e.g. mp3)
+        # Same key the analyzer's own JSON uses: the normalised track
+        # name SoundFlow looks up.
+        key = analyzer.normalize(verdict["track_name"])
+        tracks[key] = verdict
+        _apply_spectral_verdict(r, verdict, cfg)
+    if not tracks:
+        print("  [audio analysis] no stems could be analysed.")
+        return None
+    payload = {
+        "generated_at": datetime.datetime.now(
+            datetime.timezone.utc).isoformat(),
+        "source_dir": str(stems_dir),
+        "method": "spectral-numpy-v1",
+        "tracks": tracks,
+    }
+    out = Path(stems_dir) / "audio_analysis.json"
+    _write_analysis_json(payload, out)
+    try:
+        SOUNDFLOW_ANALYSIS_DIR.mkdir(parents=True, exist_ok=True)
+        _write_analysis_json(payload, SOUNDFLOW_ANALYSIS_PATH)
+        print(f"  [audio analysis] wrote {out}")
+        print(f"  [audio analysis] copied to {SOUNDFLOW_ANALYSIS_PATH} "
+              f"(for SoundFlow v3)")
+    except OSError as exc:
+        print(f"  [audio analysis] wrote {out} (could not copy to "
+              f"{SOUNDFLOW_ANALYSIS_PATH}: {exc})")
+    return payload
+
+
+# ---------------------------------------------------------------------------
 # Preview + interactive resolution
 # ---------------------------------------------------------------------------
 
@@ -650,6 +852,12 @@ def resolve_flagged(results: list[MatchResult], cfg: PrepConfig,
                 # Keep the low-confidence default.
                 r.needs_review = False
                 r.reason += " (kept by user in preview)"
+                if r.audio_suggested:
+                    # The folder came from the audio, not the name —
+                    # remember it like the manual 'audio' flow does.
+                    aliases.setdefault("exact", {})[r.norm] = r.folder
+                    save_aliases()
+                    print("  (saved to aliases.yaml)")
                 break
             if low == "":
                 r.status = "skipped"
@@ -1227,6 +1435,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--audio-analysis", action="store_true",
                     help="Enable the experimental librosa audio classifier "
                          "for unmatched names (best-effort; needs librosa)")
+    ap.add_argument("--no-spectral-analysis", action="store_true",
+                    help="Skip the automatic spectral (numpy) analysis "
+                         "of unclear stems — name-only matching")
     ap.add_argument("--dry-run", action="store_true",
                     help="Stop after the preview (no Pro Tools connection)")
     args = ap.parse_args(argv)
@@ -1251,6 +1462,11 @@ def main(argv: list[str] | None = None) -> int:
                           use_audio_analysis=args.audio_analysis)
                for p in files]
     detect_pairs(results)
+    # Spectral analysis, weak names only (unmatched / tied /
+    # low-confidence) — a clear name always wins. Writes
+    # audio_analysis.json for the SoundFlow v3 script.
+    apply_spectral_analysis(results, cfg, args.stems_dir,
+                            enabled=not args.no_spectral_analysis)
     print_plan(results, cfg)
 
     # Early warning (not fatal yet — the preview is still useful): stereo
