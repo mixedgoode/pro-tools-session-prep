@@ -12,8 +12,11 @@ included as data files; on first launch inside the .app the GUI copies
 them to ~/Library/Application Support/ProToolsSessionPrep so they stay
 writable (see prep_gui.resolve_data_dir).
 
-ffmpeg is NOT bundled — it is an external binary the GUI calls for
-L/R stereo pairs. Install it on the Mac with: brew install ffmpeg.
+ffmpeg IS bundled now: the `imageio-ffmpeg` package ships a static
+ffmpeg binary inside its wheel, and py2app copies the whole package
+(including the binary) into the .app. prep_session.resolve_ffmpeg()
+prefers a system ffmpeg on PATH when one exists and falls back to
+that bundled binary otherwise — no separate ffmpeg install needed.
 """
 
 from setuptools import setup
@@ -22,8 +25,11 @@ APP = ["prep_gui.py"]
 DATA_FILES = [("", ["config.yaml", "aliases.yaml"])]
 OPTIONS = {
     # py-ptsl is imported lazily inside functions, so list it explicitly
-    # — static analysis alone might miss it.
-    "packages": ["yaml", "ptsl"],
+    # — static analysis alone might miss it. imageio_ffmpeg is also
+    # imported lazily (inside resolve_ffmpeg) and ships the ffmpeg
+    # binary as package data, so it must be listed as a package for
+    # py2app to copy the whole thing (binary included) into the .app.
+    "packages": ["yaml", "ptsl", "imageio_ffmpeg"],
     "includes": ["ptsl.PTSL_pb2"],
     "plist": {
         "CFBundleName": "Pro Tools Session Prep",

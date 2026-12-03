@@ -73,6 +73,9 @@ USAGE
 
 REQUIREMENTS
   pip install py-ptsl==602.0.1 pyyaml
+  ffmpeg for L/R stereo pairs: system ffmpeg (brew install ffmpeg),
+  or pip install imageio-ffmpeg — its static binary is bundled in
+  the packaged .app, so the app needs no separate ffmpeg install.
   Optional (audio analysis only): pip install librosa
   Pro Tools 2022.12+ Studio/Ultimate with scripting enabled, session open.
 """
@@ -81,6 +84,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import os
 import re
 import shutil
 import subprocess
@@ -410,8 +414,41 @@ def detect_pairs(results: list[MatchResult]) -> None:
 # Stereo combining (ffmpeg)
 # ---------------------------------------------------------------------------
 
+def resolve_ffmpeg(ffmpeg_cmd: str = "ffmpeg") -> tuple[str | None, str]:
+    """Find an ffmpeg binary to use for L/R pair combining.
+
+    Order:
+    1. An explicit ffmpeg_path set in config.yaml — respected as-is
+       (only used if the binary actually exists).
+    2. System ffmpeg on PATH (e.g. `brew install ffmpeg`).
+    3. The static binary bundled with the `imageio-ffmpeg` pip
+       package — installed with the app, so the packaged .app works
+       with no separate ffmpeg install.
+    Returns (path, source) where source is "custom", "system",
+    "imageio-ffmpeg", or "missing" (path None). No network, no
+    download — imageio-ffmpeg ships the binary inside its wheel.
+    (Do NOT hardcode a static-binary download URL: the commonly
+    cited evermeet.cx one returns 410 Gone.)
+    """
+    if ffmpeg_cmd != "ffmpeg":
+        found = shutil.which(ffmpeg_cmd)
+        return (found, "custom") if found else (None, "missing")
+    found = shutil.which("ffmpeg")
+    if found:
+        return (found, "system")
+    try:
+        import imageio_ffmpeg
+        bundled = imageio_ffmpeg.get_ffmpeg_exe()
+        if bundled and os.path.isfile(bundled) \
+                and os.access(bundled, os.X_OK):
+            return (bundled, "imageio-ffmpeg")
+    except Exception:
+        pass
+    return (None, "missing")
+
+
 def ffmpeg_available(ffmpeg_cmd: str = "ffmpeg") -> bool:
-    return shutil.which(ffmpeg_cmd) is not None
+    return resolve_ffmpeg(ffmpeg_cmd)[0] is not None
 
 
 def combine_stereo_pair(l_path: Path, r_path: Path, out_path: Path,
@@ -443,7 +480,8 @@ def combine_stereo_pair(l_path: Path, r_path: Path, out_path: Path,
     except FileNotFoundError as exc:
         raise RuntimeError(
             f"ffmpeg not found ({ffmpeg_cmd!r}). Install it first: "
-            f"brew install ffmpeg") from exc
+            f"brew install ffmpeg (or pip install imageio-ffmpeg)") \
+            from exc
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(
             f"ffmpeg timed out combining {l_path.name} + {r_path.name}"
@@ -734,13 +772,18 @@ def execute(results: list[MatchResult], cfg: PrepConfig,
     try:
         if cfg.pair_mode == "stereo":
             pairs = [r for r in to_import if r.pair_with]
-            if pairs and not ffmpeg_available(cfg.ffmpeg_path):
+            # Resolve once: system ffmpeg, else the binary bundled
+            # with imageio-ffmpeg (shipped inside the packaged .app).
+            ffmpeg_cmd, ffmpeg_source = resolve_ffmpeg(cfg.ffmpeg_path)
+            if pairs and ffmpeg_cmd is None:
                 raise RuntimeError(
                     "ffmpeg not found, but this run has L/R pairs to "
                     "combine. Install it first: brew install ffmpeg "
                     "(or set pair_detection.mode: two-mono in "
                     "config.yaml to import pairs as separate mono "
                     "tracks). Nothing was imported.")
+            if pairs:
+                print(f"  Using ffmpeg ({ffmpeg_source}): {ffmpeg_cmd}")
             if pairs:
                 tmpdir = tempfile.TemporaryDirectory(
                     prefix="pt-prep-combined-")
@@ -769,7 +812,7 @@ def execute(results: list[MatchResult], cfg: PrepConfig,
                     print(f"Combining stereo pair: {l_side.path.name} + "
                           f"{r_side.path.name} -> {out_name} ...")
                     combine_stereo_pair(l_side.path, r_side.path,
-                                        out_path, cfg.ffmpeg_path)
+                                        out_path, ffmpeg_cmd)
                     l_side.import_path = out_path
                     l_side.combined_from = (l_side.path.name,
                                             r_side.path.name)

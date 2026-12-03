@@ -1,0 +1,50 @@
+# build-macos.yml — build ProToolsSessionPrep.app on a Mac runner and
+# upload it as a .dmg. The .app cannot be built on Linux (py2app is
+# macOS-only), so every push to main (and manual runs) builds it here.
+#
+# Result: download "ProToolsSessionPrep-macOS" from the run's Artifacts
+# in the Actions tab, open the .dmg, drag the app to Applications.
+# The app is unsigned (no Apple Developer account yet) — first open
+# needs right-click > Open. See README.md "Getting a ready-to-open
+# package" for the full flow.
+
+name: Build macOS app
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check tkinter is available
+        run: python3.12 -c "import tkinter; print('tkinter OK')"
+
+      - name: Install dependencies
+        run: |
+          python3.12 -m pip install --upgrade pip
+          python3.12 -m pip install py-ptsl==602.0.1 pyyaml py2app imageio-ffmpeg
+
+      - name: Build the app
+        run: ./build_app.sh
+
+      - name: Make the .dmg
+        run: |
+          hdiutil create -volname ProToolsSessionPrep \
+            -srcfolder dist/ProToolsSessionPrep.app \
+            -ov -format UDZO ProToolsSessionPrep.dmg
+
+      - name: Upload the .dmg
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProToolsSessionPrep-macOS
+          path: ProToolsSessionPrep.dmg

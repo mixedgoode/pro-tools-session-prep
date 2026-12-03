@@ -35,8 +35,10 @@ cd ~/pro-tools-session-prep
 python3.12 -m venv venv
 source venv/bin/activate
 python -m pip install py-ptsl==602.0.1 pyyaml
-# Required for L/R stereo pairs (combine before import):
-brew install ffmpeg
+# For L/R stereo pairs (combine before import) — pick one:
+#   brew install ffmpeg
+# ...or install the bundled fallback (the packaged .app uses this):
+python -m pip install imageio-ffmpeg
 # Optional, only for the experimental audio classifier:
 python -m pip install librosa
 ```
@@ -71,9 +73,10 @@ cd ~/pro-tools-session-prep
 What `build_app.sh` does: checks `python3.12` and `tkinter` exist
 (if tkinter is missing it prints the fix: `brew install
 python-tk@3.12`), reuses/creates the `./venv`, installs
-`py-ptsl==602.0.1`, `pyyaml` and `py2app`, then runs
-`python setup.py py2app`. ffmpeg is NOT bundled — install it once
-with `brew install ffmpeg` (needed only for L/R stereo pairs).
+`py-ptsl==602.0.1`, `pyyaml`, `py2app` and `imageio-ffmpeg`, then
+runs `python setup.py py2app`. ffmpeg IS bundled in the .app via
+imageio-ffmpeg (needed only for L/R stereo pairs); a system ffmpeg
+on PATH is still preferred when one exists.
 
 You can also run the GUI without building the app:
 `venv/bin/python prep_gui.py` (same folder, same venv).
@@ -92,6 +95,37 @@ You can also run the GUI without building the app:
   routing rules, edit that copy — or delete it and relaunch to
   re-copy the bundled one. When running from Terminal, the files next
   to the scripts are used instead.
+
+## Getting a ready-to-open package (no install)
+
+The .app can't be built on the Linux machine this was written on
+(py2app is macOS-only), so the build runs on GitHub's Mac runners
+instead — every push to `main` produces a fresh .dmg. Set it up once:
+
+1. Create a GitHub repo (e.g. `pro-tools-session-prep`) and push
+   this whole folder to it — including `.github/workflows/`, which
+   is already in the folder.
+2. Open the repo on GitHub → **Actions** tab → the latest
+   "Build macOS app" run. It takes a few minutes.
+3. When it finishes, scroll to **Artifacts** at the bottom of the
+   run page and download **ProToolsSessionPrep-macOS** — it contains
+   `ProToolsSessionPrep.dmg`.
+4. Open the .dmg, drag `ProToolsSessionPrep.app` to Applications,
+   double-click it. New versions work the same way: push, wait a
+   few minutes, download the new .dmg.
+
+**Gatekeeper, read this:** the app is unsigned, so macOS will block
+a plain double-click the first time ("cannot be opened because the
+developer cannot be verified"). Right-click (or Control-click) the
+app and choose **Open**, then click Open in the dialog — that runs
+it, and macOS remembers the choice. (Or in Terminal:
+`xattr -d com.apple.quarantine /Applications/ProToolsSessionPrep.app`.)
+Proper signing and notarization needs a paid Apple Developer account
+and is a later step if this ever goes to friends widely.
+
+The .app still needs Pro Tools open with the template session and
+scripting enabled (see below), and folder moves / mix-group
+assignments stay manual steps listed in the verification report.
 
 ## Enable scripting in Pro Tools
 
@@ -197,7 +231,11 @@ stereo track (decided Dec 2)**. Each file is a stereo WAV carrying
 audio on only one side, so before import the script runs ffmpeg:
 left channel from the L file + right channel from the R file → one
 true stereo WAV (24-bit PCM), then imports that as one stereo track.
-Requires `ffmpeg` on PATH (`brew install ffmpeg`); the combined file
+Needs an ffmpeg binary: system ffmpeg on PATH (`brew install ffmpeg`)
+is preferred, otherwise the script falls back to the static binary
+bundled with the `imageio-ffmpeg` package (shipped inside the
+packaged .app, so no install needed there). If neither exists the run
+aborts with a clear error before importing anything. The combined file
 lives in a temp dir for the run only — Pro Tools copies it into the
 session folder on import. PTSL cannot combine two mono files into one
 stereo track on import, which is why the combining happens with

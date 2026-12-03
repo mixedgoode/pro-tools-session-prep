@@ -1,0 +1,8 @@
+# Build outputs and local state — not committed.
+venv/
+dist/
+build/
+__pycache__/
+*.pyc
+prep-report-*.txt
+.DS_Store

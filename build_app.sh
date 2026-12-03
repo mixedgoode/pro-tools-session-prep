@@ -37,7 +37,7 @@ fi
 # shellcheck disable=SC1091
 source venv/bin/activate
 python -m pip install --upgrade pip
-python -m pip install py-ptsl==602.0.1 pyyaml py2app
+python -m pip install py-ptsl==602.0.1 pyyaml py2app imageio-ffmpeg
 
 echo "Building the .app (this takes a minute)…"
 python setup.py py2app
@@ -45,5 +45,5 @@ python setup.py py2app
 echo ""
 echo "Built: dist/ProToolsSessionPrep.app"
 echo "Drag it to /Applications or your Desktop and double-click it."
-echo "ffmpeg is NOT bundled — install it once with: brew install ffmpeg"
-echo "(needed only for combining L/R stereo pairs)."
+echo "ffmpeg is bundled via imageio-ffmpeg (no separate install needed);"
+echo "a system ffmpeg on PATH is still preferred when one exists."
