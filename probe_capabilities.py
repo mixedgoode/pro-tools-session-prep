@@ -63,15 +63,35 @@ class CId_GetColorPalette(Operation):
     pass
 
 
-class CId_SetTrackColor(Operation):
+class _TrackIdOrNameOp(Operation):
+    """Base for ops whose request has a track_ids/track_names pair.
+
+    The client serialises with always_print_fields_with_no_presence,
+    so whichever half we did NOT pass still arrives in the JSON as an
+    empty list — and Pro Tools 2026 rejects the request with
+    "Only one of 'track_ids' and 'track_names' must be defined".
+    Drop the empty half before sending.
+    """
+
+    def json_messup(self, in_json):
+        import json
+        d = json.loads(in_json)
+        if not d.get("track_ids"):
+            d.pop("track_ids", None)
+        if not d.get("track_names"):
+            d.pop("track_names", None)
+        return json.dumps(d)
+
+
+class CId_SetTrackColor(_TrackIdOrNameOp):
     pass
 
 
-class CId_SetTrackMainOutputAssignments(Operation):
+class CId_SetTrackMainOutputAssignments(_TrackIdOrNameOp):
     pass
 
 
-class CId_DeleteTracks(Operation):
+class CId_DeleteTracks(_TrackIdOrNameOp):
     pass
 
 
