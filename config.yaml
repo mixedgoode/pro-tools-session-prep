@@ -60,3 +60,47 @@ level_warnings:
   clipped_peak: 0.999
   quiet_peak: 0.01
   silent_peak: 0.0001
+
+# ---- Fake stereo / dual-mono (level-offset) ----
+# Scott's Session Setup numbers (his config.default.json
+# fake_stereo), reimplemented here from the astats diff/sum
+# identities — see prep_session.py dual_mono_assessment().
+#   resid_db: residual (L minus gain-matched R) at/below this,
+#     relative to the louder channel, means one mono signal at
+#     two levels. -80 dB is Scott's number.
+#   tol_db: smallest gain offset worth calling "level-offset"
+#     (below it the identical test has already fired).
+#   pan_depth_db: session pan depth in dB (negative, e.g. -3).
+#     Scott reads the real value from the session; py-ptsl
+#     exposes no pan-depth read and no pan-set op, so ours is a
+#     config value. It drives the suggested pan in the preview
+#     and the gain compensation in the mono render.
+fake_stereo:
+  resid_db: -80
+  tol_db: 0.1
+  pan_depth_db: -3
+
+# ---- Post-import jobs ----
+# Parameters only — every job is OFF by default and enabled per
+# run (GUI checkboxes / CLI --strip-silence / --batch-fades).
+# Only the two jobs py-ptsl + ffmpeg can actually do are here;
+# duplicate playlists, inputs-to-no-input and insert-a-plugin
+# were dropped (no PTSL op exists — see README.md).
+#   strip_silence: Scott's Strip Silence defaults (his
+#     config.default.json strip). threshold_db: silence below
+#     this is stripped; min_duration_ms: silence must last this
+#     long to be stripped; start/end_pad_ms: silence kept at
+#     each end after trimming.
+#   batch_fades: preset_name is the PTSL Batch Fades preset NAME
+#     (Scott's config holds a preset NUMBER 1-5; PTSL wants the
+#     name — "1" is his default slot, kept as the default name).
+#     adjust_bounds: auto-adjust clip boundaries to fit fades.
+jobs:
+  strip_silence:
+    threshold_db: -78
+    min_duration_ms: 2000
+    start_pad_ms: 2000
+    end_pad_ms: 2654
+  batch_fades:
+    preset_name: "1"
+    adjust_bounds: false
