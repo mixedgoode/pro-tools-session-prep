@@ -1,0 +1,262 @@
+# Pro Tools Session Prep — Josh's mix template
+
+Free, local, no-subscription stem importer for Pro Tools 2026.11.1 on Mac.
+Scans a folder of stems, matches each file to a routing folder in the mix
+template, shows a preview plan, and only touches Pro Tools after you type
+`APPLY`. Then it imports the stems as new tracks, sets each track's color,
+and prints a verification report naming any mismatch.
+
+**Status: drafted Dec 2, 2026. NOT tested live** — Pro Tools is not
+installed on the machine this was written on. Run `probe_capabilities.py`
+first with the template open (see below).
+
+## Files
+
+| File | What it is |
+|---|---|
+| `prep_session.py` | The script. Preview → confirm → import → color → verify. |
+| `prep_gui.py` | The same flow in a window (tkinter, no new dependencies). See "GUI" below. |
+| `setup.py` + `build_app.sh` | One-time packaging: builds the double-clickable `ProToolsSessionPrep.app` (Mac only). |
+| `config.yaml` | The folder map: routing folders, colors, keywords, folder hints, low-confidence defaults, pair mode. Edit this, not the script, to change routing. |
+| `aliases.yaml` | Learned corrections. Saved automatically when you assign a flagged file in the preview; checked before the keyword rules on later runs. |
+| `probe_capabilities.py` | Live capability probe (throwaway track). Run first. |
+| `README.md` | This file. |
+
+## Install (on the Mac)
+
+```sh
+python3 --version        # needs 3.11+; macOS ships 3.9, so install a newer one:
+brew install python@3.12
+python3.12 --version
+
+# Homebrew Python refuses system-wide pip installs (PEP 668), so use a
+# virtual environment inside the project folder:
+cd ~/pro-tools-session-prep
+python3.12 -m venv venv
+source venv/bin/activate
+python -m pip install py-ptsl==602.0.1 pyyaml
+# Required for L/R stereo pairs (combine before import):
+brew install ffmpeg
+# Optional, only for the experimental audio classifier:
+python -m pip install librosa
+```
+Run the scripts with the venv active (`source venv/bin/activate` first),
+or call it directly: `venv/bin/python probe_capabilities.py`.
+
+## GUI (no Terminal for day-to-day runs)
+
+`prep_gui.py` is the same preview → confirm → import → verify flow in
+a window. It imports the matching/preview/execute logic from
+`prep_session.py` — the rules live in one place (`config.yaml`), not
+two. Flagged and low-confidence rows are highlighted in the preview
+table; double-click a row's Folder cell (or use the dropdown in the
+panel below the table) to reassign it, and the assignment is saved to
+`aliases.yaml` exactly like the CLI does. APPLY stays disabled until
+the preview is shown and every flagged row is resolved (assigned,
+skipped, or a low-confidence default explicitly confirmed) — the
+preview/confirm step is never bypassed. A "Check Pro Tools connection"
+button tests the Pro Tools link before you commit to a run, and the
+log pane shows progress plus the final verification report.
+
+**One-time Terminal setup is still needed** (venv + packages + the
+build step below). After that it is double-click the app.
+
+```sh
+cd ~/pro-tools-session-prep
+./build_app.sh
+# → dist/ProToolsSessionPrep.app — drag it to /Applications or the
+#   Desktop and double-click it from then on.
+```
+
+What `build_app.sh` does: checks `python3.12` and `tkinter` exist
+(if tkinter is missing it prints the fix: `brew install
+python-tk@3.12`), reuses/creates the `./venv`, installs
+`py-ptsl==602.0.1`, `pyyaml` and `py2app`, then runs
+`python setup.py py2app`. ffmpeg is NOT bundled — install it once
+with `brew install ffmpeg` (needed only for L/R stereo pairs).
+
+You can also run the GUI without building the app:
+`venv/bin/python prep_gui.py` (same folder, same venv).
+
+**Caveats — read these:**
+- The `.app` build **must run on Josh's Mac**. py2app only builds
+  macOS apps; it cannot be built on the Linux machine this was
+  written on, and the GUI has **not been run live against Pro Tools
+  here** — same status as the CLI. Run `probe_capabilities.py` first.
+- The GUI does not change what PTSL can do: folder moves and
+  mix-group assignments are still manual steps, listed per-track in
+  the verification report (see "What PTSL can and cannot do" below).
+- When running from the `.app`, `config.yaml` / `aliases.yaml` live
+  in `~/Library/Application Support/ProToolsSessionPrep` (copied there
+  from the app on first launch so they stay writable). To change the
+  routing rules, edit that copy — or delete it and relaunch to
+  re-copy the bundled one. When running from Terminal, the files next
+  to the scripts are used instead.
+
+## Enable scripting in Pro Tools
+
+1. Pro Tools **Studio or Ultimate** only (PTSL is not in Artist/Intro).
+2. **Setup → Preferences → enable "Pro Tools Scripting"** (the PTSL
+   server). If the checkbox is missing, check the Pro Tools version —
+   scripting arrived in 2022.9 and Josh is on 2026.11.1, so it should
+   be there.
+3. Open the mix template session. PTSL does not start at the empty
+   dashboard — a session must be open, and it listens on
+   `localhost:31416`. Quick check: `lsof -i :31416` while Pro Tools
+   is running with a session open.
+
+## First run: probe the risky calls
+
+```sh
+python3 probe_capabilities.py
+# Optional import test (strongest with a file at a different sample
+# rate than the session, e.g. 44.1k into a 48k session):
+python3 probe_capabilities.py --import-test ~/stems/_KICK.wav
+```
+
+It creates a throwaway track `__PTSL_PROBE__`, tests the three things
+this project depends on, and deletes the track again:
+
+1. **Palette** — lists the exact color-palette strings/indices, so
+   `config.yaml` color names can be matched to them.
+2. **Insertion point** — creates the probe track *after* the last track
+   inside KICKS and reads back its `parent_folder_name`. This answers
+   whether new tracks land inside a routing folder (PTSL has no
+   move-into-folder command — see below).
+3. **Color round-trip** — sets the probe track to red and reads
+   `track.color` back, which also reveals the format Pro Tools reports
+   colors in (name vs hex).
+4. **Import test** (`--import-test` only) — imports one file with
+   **ConvertAudio (Copy + convert to the session sample rate)** as a
+   new track, then checks the session's Audio Files folder for the
+   copied file and reads its sample rate. This is the live
+   verification of the hard requirement: Pro Tools' actual Import
+   Audio, Copy (not Add/link), converted to the session rate. The
+   test track is deleted afterwards.
+
+## Usage
+
+```sh
+# Preview only (always safe — no Pro Tools connection):
+python3 prep_session.py "/path/to/stems" --dry-run
+
+# Full run: preview, resolve flagged files, type APPLY to import:
+python3 prep_session.py "/path/to/stems"
+
+# Also try the experimental audio classifier on unmatched names:
+python3 prep_session.py "/path/to/stems" --audio-analysis
+```
+
+Flow: scan → match → preview plan → you assign any flagged files
+(assignments are saved to `aliases.yaml`) → type `APPLY` → import →
+color → verification report (also saved as `prep-report-<time>.txt`).
+
+## How matching works
+
+Checked in this order per file (first hit wins):
+
+1. **Aliases** (`aliases.yaml`) — corrections you already made.
+2. **Low-confidence defaults** — unclear/unnamed vocal stems
+   (numbered REC takes, `Hk`/`Hk2`, `ALL Vox Bus`, `choir bus`,
+   `spooky vocal bus`) default to the **top of BGV BUS**, shown as
+   `OK-LOWCONF` in the preview. Press Enter to keep the default or
+   type a different folder — nothing is imported until you confirm.
+3. **Known unknowns** — names with no sensible default. Flagged, never
+   guessed. (Currently empty by design — see below.)
+4. **Special files** — demo / rough / reference mixes go on the
+   existing **REF** track by hand (PTSL cannot drop audio onto an
+   existing track). Flagged as `SPECIAL`, never auto-routed.
+5. **Keyword rules + containing-folder hints** — stems arrive
+   pre-sorted (`TM bass`, `TM drums`, `TM gtrs`, `TM instr`,
+   `TM vocals`), so the parent folder narrows the candidates to one
+   family and the filename decides inside it. If the filename's best
+   match is outside the hinted family, the file is flagged as a
+   **conflict**. Scoring: multi-word phrase 3, exact token 2,
+   substring 1; short keywords (`tom`, `ac`, `sd`) are exact-token
+   only, so `tom` never fires inside `custom`.
+   - **Global folders** (`SENT VFX`, `TRANSITIONS`): their keywords
+     are matched everywhere, because printed FX can arrive inside any
+     subfolder — a printed reverb in `TM vocals` still belongs in
+     `SENT VFX`. Printed effects (`reverb.wav`, `B-Delay`) go to
+     **SENT VFX** (Dec 2, per Josh).
+6. **Audio analysis** (only with `--audio-analysis`, only if librosa
+   is installed) — spectral heuristics guess kick/snare/cymbal/bass
+   for names like `boom`. Best-effort, threshold 0.70, never silent:
+   below threshold the file stays flagged.
+
+**Artist-specific odd names are NOT hardcoded as universal rules**
+(Dec 2, per Josh). In the Taco Miel project `dots` was a synth and
+`outro lead` a filtered guitar/synthy lead — but those names vary
+massively by project. They are documented in `config.yaml` as
+one-offs only. The mechanism for them is: containing-folder hint +
+preview + learned aliases (assign once, remembered forever).
+
+**L/R pairs** (`ac g L` / `ac g R`, `lo hrm L` / `r`) are detected
+and, per `pair_detection.mode` in `config.yaml`, combined into **one
+stereo track (decided Dec 2)**. Each file is a stereo WAV carrying
+audio on only one side, so before import the script runs ffmpeg:
+left channel from the L file + right channel from the R file → one
+true stereo WAV (24-bit PCM), then imports that as one stereo track.
+Requires `ffmpeg` on PATH (`brew install ffmpeg`); the combined file
+lives in a temp dir for the run only — Pro Tools copies it into the
+session folder on import. PTSL cannot combine two mono files into one
+stereo track on import, which is why the combining happens with
+ffmpeg beforehand. Set `mode: two-mono` to keep pairs as two separate
+mono tracks instead.
+
+**Filename cleanup:** the `_ ` prefix on every stem (and a trailing
+`_`, e.g. `taco miel demo_`) is stripped for track names.
+
+**Groups (Dec 2, per Josh):** lead vocal stems join `Lead Vox
+(LEAD VCA)`; all BGV stems join `BGVs (BGV VCA)`; everything else
+joins no group. **Sends are left alone** (Dec 2, per Josh).
+
+## What PTSL can and cannot do (verified from py-ptsl 602.0.1 source)
+
+| Operation | Status |
+|---|---|
+| Import audio as new tracks | ✅ `Engine.import_audio()` → `CId_Import`, `import_type=IType_Audio` (confirmed by py-ptsl's own test). Called with **`ConvertAudio`, new track, session start** — this is Pro Tools' actual Import Audio with **Copy + convert to the session sample rate/format**, not Add/link. Evidence: the SoundFlow forum (same PTSL Import command) reports `AddAudio` links the file and plays at the wrong speed when the sample rate differs, while `ConvertAudio`/`Default` fixes the sample rate via Pro Tools' "Processing Audio" conversion; the PT Reference Guide says files at a different sample rate must be converted or they play back at the wrong speed/pitch. `AddAudio` is never used here. Verify live with `probe_capabilities.py --import-test`. |
+| Read track list, folder, color | ✅ `Engine.track_list()` → `Track.parent_folder_name`, `.parent_folder_id`, `.color`. |
+| Set track color | ✅ `CId_SetTrackColor` exists in the protocol (`{track_ids, track_names, color_index}`); `CId_GetColorPalette` lists the palette. Not wrapped by py-ptsl's Engine — this script defines the op classes itself. |
+| Set track output | ⚠️ Command exists (`CId_SetTrackMainOutputAssignments`) but there is **no PTSL command to list existing signal paths**, so bus-path ids cannot be resolved from the API. Not called. Moot once a track is inside its folder (output follows the folder). |
+| Move a track into a routing folder | ❌ **No such command in the full 138-command PTSL enum.** Manual step (drag in Edit window), listed per-track in the report. The probe tests whether creating a track after a folder member lands it inside (unverified). |
+| Assign a track to a mix group | ❌ **No mix-group command in PTSL** (only clip groups). Manual step, listed per-track in the report. |
+| Read back a track's output | ❌ `Track` has no output field; `GetTrackControlInfo` covers only volume/pan/mute/plugin params. |
+
+## TODOs — verify live on the Mac
+
+1. **Probe first** (`probe_capabilities.py`): palette strings, color
+   round-trip, insertion-point folder behavior. Record results here.
+2. **Import call**: run `probe_capabilities.py --import-test` with a
+   file at a different sample rate than the session and confirm the
+   copy in the session's Audio Files folder is at the session rate
+   (this verifies ConvertAudio = Copy + SRC live). If Pro Tools shows
+   a dialog (e.g. sample-rate mismatch), py-ptsl sets no gRPC
+   deadline and the call can hang — run with
+   `timeout 300 python3 prep_session.py ...` or watch for dialogs.
+3. **Signal-path ids**: if the insertion-point trick fails and folder
+   moves stay manual, check whether `SetTrackMainOutputAssignments`
+   can be fed usable ids at all (no list command exists — may need
+   the folder track's id or the bus name; unconfirmed).
+4. **Folder-move / group fallback**: if manual dragging gets old, the
+   fallback is free UI automation (Hammerspoon + Accessibility) to
+   drag tracks into folders and set group membership. Not written yet
+   — only build it if the manual steps prove annoying, since scripted
+   dragging in Pro Tools is fragile.
+5. **Track.color format**: note what the probe reads back (name vs
+   hex) and adjust the verification comparison in `prep_session.py`
+   if needed.
+6. **Keyword map**: add real filename examples from the next project
+   if the Taco Miel keywords misfire anywhere.
+
+## Safety notes
+
+- The script never deletes, moves, or renames files on disk, and
+  never touches sends, plugins, or automation.
+- It refuses to target parallels, verbs, auxes, or buses
+  (`never_stem_targets` in `config.yaml`) even if a keyword matches.
+- It aborts if any configured stem folder is missing from the open
+  session — open the mix template first.
+- If a PTSL call fails mid-run, the script stops and says so plainly;
+  already-imported tracks will appear as duplicates on a re-run, so
+  check the session before retrying.

@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+"""
+probe_capabilities.py — test the risky PTSL calls on Josh's Mac before
+trusting prep_session.py with a real project.
+
+Run with the mix template OPEN in Pro Tools 2026.11.1. It:
+  1. Connects and prints the PTSL version + session name.
+  2. Lists the track color palette (exact strings + indices).
+  3. Lists every track with type, parent folder and color.
+  4. Creates a throwaway stereo audio track "__PTSL_PROBE__" inserted
+     AFTER the last track inside the KICKS folder, then reads back its
+     parent_folder_name — this answers whether the CreateNewTracks
+     insertion-point trick lands a track inside a routing folder
+     (PTSL has no move-into-folder command, so this is the main open
+     question).
+  5. Sets the probe track's color to the palette entry matching "red"
+     and reads it back (verifies SetTrackColor + the Track.color format).
+  6. Deletes the probe track again.
+
+Optional step 7 (--import-test FILE): imports one audio file with
+ConvertAudio (Copy + convert to the session sample rate — the same
+call prep_session.py uses) as a new track, then checks the session's
+Audio Files folder for the copied file and reads its sample rate
+with the stdlib wave/aifc modules. This is the live verification of
+Josh's hard requirement: Import Audio with Copy (not Add/link),
+converted to the session rate. The test track is deleted afterwards.
+Use a file at a DIFFERENT sample rate than the session (e.g. a 44.1k
+stem into a 48k session) for the strongest check; --expect-sr N
+overrides the expected rate (default: the session's own rate).
+
+Nothing else is changed. If any step fails it is reported and the
+probe continues with the rest; the probe track is deleted in a
+finally block.
+
+USAGE
+  python3 probe_capabilities.py [--folder KICKS] [--color red]
+  python3 probe_capabilities.py --import-test ~/stems/_KICK.wav
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from ptsl import open_engine
+import ptsl.PTSL_pb2 as pt
+from ptsl.ops import Operation
+
+
+class CId_GetColorPalette(Operation):
+    pass
+
+
+class CId_SetTrackColor(Operation):
+    pass
+
+
+class CId_DeleteTracks(Operation):
+    pass
+
+
+PROBE_NAME = "__PTSL_PROBE__"
+
+
+def find_tracks(engine, name: str):
+    return [t for t in engine.track_list() if t.name == name]
+
+
+def audio_file_sample_rate(path: Path) -> int | None:
+    """Sample rate of a WAV/AIFF file via stdlib only (None if unreadable)."""
+    try:
+        if path.suffix.lower() in (".wav", ".wave"):
+            import wave
+            with wave.open(str(path), "rb") as w:
+                return w.getframerate()
+        if path.suffix.lower() in (".aif", ".aiff"):
+            import aifc
+            with aifc.open(str(path), "rb") as a:
+                return a.getframerate()
+    except Exception:
+        return None
+    return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--folder", default="KICKS",
+                    help="Routing folder to probe insertion into")
+    ap.add_argument("--color", default="red",
+                    help="Palette color name to test")
+    ap.add_argument("--import-test", type=Path, default=None,
+                    help="Optional: import this audio file with "
+                         "ConvertAudio and verify the copy in the "
+                         "session's Audio Files folder is at the "
+                         "session sample rate (best with a file at a "
+                         "different rate than the session)")
+    ap.add_argument("--expect-sr", type=int, default=None,
+                    help="Expected sample rate of the imported copy "
+                         "(default: the session's own rate)")
+    args = ap.parse_args(argv)
+
+    results: dict[str, str] = {}
+    with open_engine(company_name="GoodePrep",
+                     application_name="probe_capabilities.py") as engine:
+        # 1. Connection basics.
+        try:
+            version = engine.ptsl_version()
+            session = engine.session_name()
+            print(f"[1] Connected: session '{session}', PTSL {version}")
+            results["connect"] = f"PASS (PTSL {version})"
+        except Exception as exc:
+            print(f"[1] FAIL — could not talk to Pro Tools: {exc!r}")
+            print("    Is a session open? Is scripting enabled "
+                  "(Setup > Preferences)? Studio/Ultimate only.")
+            return 2
+
+        # 2. Palette.
+        palette: list[str] = []
+        try:
+            op = CId_GetColorPalette(
+                color_palette_target=pt.CPTarget_Tracks)
+            engine.client.run(op)
+            palette = list(op.response.color_list)
+            print(f"[2] Track palette ({len(palette)} entries):")
+            for i, entry in enumerate(palette):
+                print(f"      {i}: {entry!r}")
+            results["palette"] = f"PASS ({len(palette)} entries)"
+        except Exception as exc:
+            print(f"[2] FAIL — GetColorPalette: {exc!r}")
+            results["palette"] = "FAIL"
+
+        # 3. Track list.
+        try:
+            tracks = engine.track_list()
+            print(f"[3] {len(tracks)} tracks in session:")
+            for t in tracks:
+                print(f"      {t.index:3} {t.name[:28]:28} "
+                      f"{pt.TrackType.Name(t.type):14} "
+                      f"folder={t.parent_folder_name or '-':14} "
+                      f"color={t.color!r}")
+            results["track_list"] = f"PASS ({len(tracks)} tracks)"
+        except Exception as exc:
+            print(f"[3] FAIL — GetTrackList: {exc!r}")
+            results["track_list"] = "FAIL"
+            return 3
+
+        # Anchor track for the insertion test: last track whose parent
+        # folder is the target folder.
+        inside = [t for t in tracks
+                  if t.parent_folder_name == args.folder]
+        anchor = inside[-1].name if inside else args.folder
+        print(f"[4] Insertion anchor: '{anchor}' "
+              f"({len(inside)} track(s) inside {args.folder})")
+
+        probe_id: str | None = None
+        try:
+            # 4. Create probe track after the anchor.
+            # NOTE: Engine.create_new_tracks() does NOT expose the
+            # insertion-point fields, so the op is run directly.
+            # TODO (verify live): does Pro Tools place the new track
+            # inside the routing folder, or just after it?
+            from ptsl import ops
+            op = ops.CId_CreateNewTracks(
+                number_of_tracks=1,
+                track_name=PROBE_NAME,
+                track_format=pt.TF_Stereo,
+                track_type=pt.TT_Audio,
+                insertion_point_position=pt.TIPoint_After,
+                insertion_point_track_name=anchor,
+            )
+            engine.client.run(op)
+            created = find_tracks(engine, PROBE_NAME)
+            if not created:
+                print("[4] FAIL — probe track was not created.")
+                results["insertion"] = "FAIL (not created)"
+            else:
+                probe = created[0]
+                probe_id = probe.id
+                inside_folder = (probe.parent_folder_name == args.folder)
+                print(f"[4] Probe track created: parent_folder="
+                      f"{probe.parent_folder_name!r} "
+                      f"(wanted {args.folder!r}) -> "
+                      f"{'INSIDE folder' if inside_folder else 'NOT inside folder'}")
+                results["insertion"] = (
+                    "PASS — lands inside folder" if inside_folder
+                    else "FAIL — lands outside folder (fallback needed)")
+
+                # 5. Color round-trip.
+                try:
+                    want = args.color.lower()
+                    idx = next(
+                        (i for i, e in enumerate(palette)
+                         if e.lower() == want),
+                        next((i for i, e in enumerate(palette)
+                              if want in e.lower()), None),
+                    )
+                    if idx is None:
+                        print(f"[5] SKIP — no palette entry for "
+                              f"'{args.color}'.")
+                        results["color"] = "SKIP (no palette entry)"
+                    else:
+                        cop = CId_SetTrackColor(
+                            track_ids=[probe_id], color_index=idx)
+                        engine.client.run(cop)
+                        back = find_tracks(engine, PROBE_NAME)[0]
+                        print(f"[5] Set color index {idx} "
+                              f"({palette[idx]!r}); read back "
+                              f"track.color={back.color!r}; "
+                              f"success_count="
+                              f"{getattr(cop.response, 'success_count', '?')}")
+                        results["color"] = (
+                            "PASS" if back.color and
+                            back.color.lower() in
+                            (args.color.lower(), palette[idx].lower())
+                            else f"CHECK — read back {back.color!r}")
+                except Exception as exc:
+                    print(f"[5] FAIL — SetTrackColor: {exc!r}")
+                    results["color"] = "FAIL"
+        except Exception as exc:
+            print(f"[4] FAIL — CreateNewTracks: {exc!r}")
+            results["insertion"] = "FAIL"
+        finally:
+            # 6. Delete the probe track.
+            try:
+                if probe_id or find_tracks(engine, PROBE_NAME):
+                    dop = CId_DeleteTracks(track_names=[PROBE_NAME])
+                    engine.client.run(dop)
+                    gone = not find_tracks(engine, PROBE_NAME)
+                    print(f"[6] Probe track deleted: "
+                          f"{'yes' if gone else 'NO — DELETE IT BY HAND'}")
+                    results["cleanup"] = "PASS" if gone else "FAIL"
+                else:
+                    print("[6] No probe track to delete.")
+                    results["cleanup"] = "PASS (nothing to delete)"
+            except Exception as exc:
+                print(f"[6] FAIL — DeleteTracks: {exc!r} — delete "
+                      f"'{PROBE_NAME}' by hand.")
+                results["cleanup"] = "FAIL"
+
+        # 7. Optional Import Audio test (ConvertAudio = Copy + SRC).
+        if args.import_test is not None:
+            test_file = args.import_test
+            if not test_file.is_file():
+                print(f"[7] SKIP — no such file: {test_file}")
+                results["import_test"] = "SKIP (file missing)"
+            else:
+                new_name: str | None = None
+                try:
+                    sess_sr = engine.session_sample_rate()
+                    expect = args.expect_sr or sess_sr
+                    print(f"[7] Importing {test_file.name} with "
+                          f"ConvertAudio (session rate: {sess_sr}) ...")
+                    before_ids = {t.id for t in engine.track_list()}
+                    engine.import_audio(
+                        [str(test_file)],
+                        audio_operations=pt.ConvertAudio,
+                        audio_destination=pt.MD_NewTrack,
+                        audio_location=pt.ML_SessionStart,
+                    )
+                    new_tracks = [t for t in engine.track_list()
+                                  if t.id not in before_ids]
+                    if new_tracks:
+                        new_name = new_tracks[0].name
+                        print(f"[7] New track: '{new_name}'")
+                    else:
+                        print("[7] WARNING — no new track appeared.")
+                    # Find the copied file in the session Audio Files
+                    # folder and read its sample rate.
+                    sess_dir = Path(engine.session_path()).parent
+                    audio_dir = sess_dir / "Audio Files"
+                    stem = test_file.stem.lstrip("_ ").strip()
+                    candidates = []
+                    if audio_dir.is_dir():
+                        candidates = [
+                            p for p in audio_dir.iterdir()
+                            if p.is_file()
+                            and p.suffix.lower() in
+                            (".wav", ".wave", ".aif", ".aiff")
+                            and stem.lower() in p.stem.lower()
+                        ]
+                    if not candidates:
+                        print(f"[7] CHECK — no file matching {stem!r} "
+                              f"found under {audio_dir}.")
+                        results["import_test"] = \
+                            "CHECK (no copy found in Audio Files)"
+                    else:
+                        for p in candidates:
+                            sr = audio_file_sample_rate(p)
+                            ok = (expect is not None and sr == expect)
+                            print(f"[7] Copy in Audio Files: {p.name} "
+                                  f"— sample rate {sr} "
+                                  f"(expected {expect}) -> "
+                                  f"{'OK' if ok else 'MISMATCH'}")
+                        srs = {audio_file_sample_rate(p)
+                               for p in candidates}
+                        results["import_test"] = (
+                            "PASS — copy in Audio Files at session rate"
+                            if expect in srs
+                            else f"FAIL — copy rate(s) {sorted(srs)} "
+                                 f"!= expected {expect}")
+                except Exception as exc:
+                    print(f"[7] FAIL — import test: {exc!r}")
+                    results["import_test"] = "FAIL"
+                finally:
+                    if new_name:
+                        try:
+                            dop = CId_DeleteTracks(
+                                track_names=[new_name])
+                            engine.client.run(dop)
+                            print(f"[7] Test track '{new_name}' deleted.")
+                        except Exception as exc:
+                            print(f"[7] Delete the test track '{new_name}' "
+                                  f"by hand: {exc!r}")
+
+    print("\n--- PROBE SUMMARY ---")
+    for key, value in results.items():
+        print(f"  {key:12} {value}")
+    print("\nIf 'insertion' failed, folder moves stay a manual step "
+          "(see README.md).")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

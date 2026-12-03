@@ -1,0 +1,20 @@
+# Learned aliases — corrections the script remembers across runs.
+# Saved automatically whenever you assign a flagged file in the preview.
+# Loaded on every run, checked BEFORE the keyword rules in config.yaml.
+#
+# exact:  normalized filename stem (lowercase, "_ " prefix stripped,
+#         separators collapsed) -> target folder name.
+# tokens: a single word/token -> target folder name. Edit by hand.
+#         Useful for a client's recurring shorthand, e.g. if a singer
+#         always labels their lead vocal "vox1".
+#
+# EXAMPLES (commented out — uncomment and edit to activate):
+# exact:
+#   boom: KICKS
+#   thud: KICKS
+# tokens:
+#   boom: KICKS
+#   thud: KICKS
+
+exact: {}
+tokens: {}
