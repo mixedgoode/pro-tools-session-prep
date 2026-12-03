@@ -229,28 +229,29 @@ class PrepApp:
         self._load_templates()
         self.template_entry.insert(
             0, self.settings.get("template_name", "JG Mix Template"))
-        ttk.Label(grid, text="Template group:").grid(
-            row=2, column=0, sticky=tk.W, padx=4, pady=2)
-        self.template_group_entry = ttk.Entry(grid, width=40)
-        self.template_group_entry.grid(row=2, column=1, sticky=tk.EW,
-                                       padx=4, pady=2)
-        self.template_group_entry.insert(
-            0, self.settings.get("template_group", ""))
+        # No Template group field (removed Dec 3, 2026 — Josh:
+        # useless now the template is picked directly). The group
+        # is derived internally — see _current_template(): a
+        # dropdown pick carries its scanned group, a typed name
+        # is looked up in the scanned list, and the remembered
+        # group in the settings file is only a silent fallback
+        # (never shown). The API call still needs the group, so
+        # it is passed along — just never typed.
         ttk.Label(grid, text="Save in:").grid(
-            row=3, column=0, sticky=tk.W, padx=4, pady=2)
+            row=2, column=0, sticky=tk.W, padx=4, pady=2)
         self.location_entry = ttk.Entry(grid, width=40)
-        self.location_entry.grid(row=3, column=1, sticky=tk.EW,
+        self.location_entry.grid(row=2, column=1, sticky=tk.EW,
                                  padx=4, pady=2)
         self.location_entry.insert(
             0, self.settings.get("last_session_location", ""))
         self.location_btn = ttk.Button(
             grid, text="Choose…", command=self._on_choose_location)
-        self.location_btn.grid(row=3, column=2, padx=4, pady=2)
+        self.location_btn.grid(row=2, column=2, padx=4, pady=2)
         grid.columnconfigure(1, weight=1)
         self._new_session_widgets = [
             self.session_name_entry, self.template_entry,
-            self.template_group_entry, self.location_entry,
-            self.location_btn, self.template_refresh_btn]
+            self.location_entry, self.location_btn,
+            self.template_refresh_btn]
         self._on_new_session_toggle()
 
         columns = ("file", "track", "action", "rate", "notes")
@@ -351,12 +352,16 @@ class PrepApp:
         self._template_by_label = {
             ps.template_label(group, name): (group, name)
             for group, name in self._templates}
+        self._template_by_name: dict[str, list[tuple[str, str]]] = {}
+        for group, name in self._templates:
+            self._template_by_name.setdefault(name, []).append(
+                (group, name))
         self.template_entry["values"] = sorted(
             self._template_by_label)
 
     def _on_refresh_templates(self) -> None:
         """Re-scan the templates folder (in case one was added
-        while the app is open). Keeps the current name/group."""
+        while the app is open). Keeps the current template pick."""
         self._load_templates()
         self.progress_label.config(
             text=f"Templates refreshed — {len(self._templates)} "
@@ -380,10 +385,12 @@ class PrepApp:
         self._selected_template = None
 
     def _on_template_selected(self, _event=None) -> None:
-        """A dropdown pick fills both the template name and its
-        group, and remembers the pick (see _selected_template).
-        Free-typed text (not a listed label) is left alone — the
-        name is whatever was typed, the group stays as-is."""
+        """A dropdown pick remembers the template (see
+        _selected_template) and silently remembers its group in
+        the settings file — there is no group field anymore, so
+        the pick is the only place the group is seen (in the
+        dropdown label itself). Free-typed text (not a listed
+        label) is left alone."""
         label = self.template_entry.get().strip()
         found = self._template_by_label.get(label)
         if found is None:
@@ -391,28 +398,44 @@ class PrepApp:
         group, name = found
         self._selected_template = (group, name)
         self._set_combobox_text(self.template_entry, name)
-        self._set_entry_text(self.template_group_entry, group)
+        ps.update_settings(template_name=name, template_group=group)
+        self.settings.update({"template_name": name,
+                              "template_group": group})
 
     def _current_template(self) -> tuple[str, str]:
-        """(template name, template group) from the template
-        fields. The stored dropdown pick wins when the fields
-        still show it (a plain name can exist in several groups,
-        so the name alone does not identify the pick); a label
-        with a group suffix ("Name  (Group)") resolves through
-        the scanned list; anything else is the typed name with
-        the typed group (so a template the scan cannot see still
-        works)."""
+        """(template name, template group) for the API call. The
+        group is derived, never typed: the stored dropdown pick
+        wins when the field still shows it (a plain name can
+        exist in several groups, so the name alone does not
+        identify the pick); a label with a group suffix
+        ("Name  (Group)") resolves through the scanned list; a
+        typed name is looked up in the scanned list — if several
+        groups share the name, the remembered group wins when it
+        is one of them, else the first match; a typed name that
+        matches the remembered template but is not in the scan
+        (templates folder unavailable) falls back to the
+        remembered group; anything else is the typed name with
+        group "" (top-level), so a template the scan cannot see
+        still works."""
         text = self.template_entry.get().strip()
-        group_text = self.template_group_entry.get().strip()
         selected = self._selected_template
-        if selected is not None and text == selected[1] \
-                and group_text == selected[0]:
+        if selected is not None and text == selected[1]:
             return selected[1], selected[0]
         if "  (" in text:
             found = self._template_by_label.get(text)
             if found is not None:
                 return found[1], found[0]
-        return text, group_text
+        matches = getattr(self, "_template_by_name", {}).get(text,
+                                                             [])
+        if matches:
+            remembered = self.settings.get("template_group", "")
+            for group, name in matches:
+                if group == remembered:
+                    return name, group
+            return matches[0][1], matches[0][0]
+        if text and text == self.settings.get("template_name", ""):
+            return text, self.settings.get("template_group", "")
+        return text, ""
 
     # -- source selection (folder / zip, feature 1) ------------------------
 
@@ -843,7 +866,9 @@ class PrepApp:
             detail + "\n\nFiles are imported with Copy + "
             "ConvertAudio (session sample rate). Nothing else "
             "changes in the session — folder filing, routing and "
-            "coloring are done by the SoundFlow script afterwards.")
+            "coloring are done by the SoundFlow script afterwards. "
+            "The imported tracks will be left selected in Pro "
+            "Tools, ready for the script.")
         if not confirm:
             return
         self._importing = True
@@ -891,12 +916,21 @@ class PrepApp:
     def _finish_import(self, result: dict) -> None:
         imported = result.get("imported", [])
         failed = result.get("failed", [])
+        selected = result.get("selected", [])
         self.progress.config(value=0)
         self.progress_label.config(text="")
         # The stems are copied into the session now — the extracted
         # zip (if any) is no longer needed.
         self._cleanup_zip_tmpdir()
         self._refresh_apply_state()
+        select_note = (
+            f" The {len(selected)} new track(s) are selected in Pro "
+            f"Tools — one Stream Deck press runs the SoundFlow "
+            f"script on them."
+            if selected else
+            " The new tracks could not be selected automatically — "
+            "select them by hand before running the SoundFlow "
+            "script (see the terminal for why).")
         if failed:
             messagebox.showwarning(
                 "Import partially failed",
@@ -905,7 +939,8 @@ class PrepApp:
                 + "\n".join(f"  - {r.track_name}: {msg}"
                             for r, msg in failed)
                 + "\n\nThe imported files are in the session; check "
-                  "the failed ones and re-run if needed.")
+                  "the failed ones and re-run if needed."
+                + select_note)
         else:
             messagebox.showinfo(
                 "Import complete",
@@ -913,7 +948,8 @@ class PrepApp:
                 "SoundFlow script "
                 "'Prep_Selected_Tracks__Classify_Move_Route_Color.js' "
                 "on the imported tracks to file, route and color "
-                "them.")
+                "them."
+                + select_note)
         self.items = []
         self._populate_tree()
         self._update_detail()
