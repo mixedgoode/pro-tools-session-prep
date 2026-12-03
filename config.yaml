@@ -33,6 +33,17 @@ pair_detection:
   mode: "stereo"
   ffmpeg_path: "ffmpeg"
 
+# ---- Pro Tools auto-launch (new-session flow only) ----
+# When creating a new session and Pro Tools is not reachable, the
+# app launches it (macOS `open -a "Pro Tools"`) and waits up to
+# this many seconds for the scripting endpoint to answer, then
+# runs the whole session setup itself. A cold launch with plugins
+# can be slow — 180s is the default. Plain import into an open
+# session never launches Pro Tools: it still fails fast when
+# Pro Tools is closed.
+protools:
+  launch_timeout_seconds: 180
+
 # ---- Level warnings (preview notes only) ----
 # The probe already measures each file's per-channel peak (linear
 # 0..1). The loudest channel is compared with these thresholds and
