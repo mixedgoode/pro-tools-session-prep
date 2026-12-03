@@ -67,6 +67,14 @@ core job):
     bar moves per file (prepare) and per chunk (import), and if a
     chunk fails the rest still run and the summary reports exactly
     which files imported and which did not.
+12. **Template dropdown** — the app reads the Pro Tools session
+    templates in `~/Documents/Pro Tools/Session Templates` and
+    offers them as a dropdown, so the template name and group
+    never have to be typed from memory. Picking one fills both
+    fields; typing a custom name still works (factory templates
+    live in the Pro Tools app bundle, not in that folder, so they
+    are not listed). "Refresh" re-scans the folder. The CLI has
+    `--list-templates` for the same list.
 
 It does NOT classify, route, color, or move tracks — the SoundFlow script
 (`Prep_Selected_Tracks__Classify_Move_Route_Color.js`) owns folder filing,
@@ -135,9 +143,10 @@ python -m pip install py-ptsl==602.0.1 pyyaml
      "Check against open session" button — warnings only.
 3. Optional: tick "Create a new session from a template, then import
    into it" and fill in the session name (prefilled from the folder
-   name, editable), the template name (default "JG Mix Template"),
-   the template group (blank = top-level template), and where to
-   save it. See "New session from template" below.
+   name, editable), pick the template from the dropdown (or type a
+   name by hand), and where to save it. "Refresh" re-scans the
+   templates folder if you added one while the app is open. See
+   "New session from template" below.
 4. Click "APPLY — import into Pro Tools" and confirm. Nothing imports
    before APPLY. The import runs in the background with a progress
    bar; the window stays responsive. After the import, run the
@@ -157,6 +166,7 @@ python3 prep_session.py /path/to/stems --new-session "Song Name" \
     [--template "JG Mix Template"] [--template-group ""] \
     [--session-location ~/Sessions]
 python3 prep_session.py --undo-last          # delete the last import's tracks
+python3 prep_session.py --list-templates     # list the session templates found
 ```
 
 Same preview as the GUI, printed to the terminal. Problem files are
@@ -217,9 +227,9 @@ The SoundFlow script `Prep_Selected_Tracks__Classify_Move_Route_Color.js`
 
 - Clear name matches move into their folder, get routed to the folder's
   bus, and colored.
-- Low-confidence vocal guesses (REC takes, `Hk`, bus bounces) are staged
-  immediately **above** the BGV BUS folder track — not inside it — for
-  Josh to file by hand.
+- Low-confidence vocal guesses (REC takes, `Hk`, bus bounces) are moved
+  into the BGV BUS folder (staging above the folder was removed Dec 3,
+  2026 after it failed 9/9 live).
 - All other low-confidence guesses (ties, unmatched names) stay at the
   top of the session untouched: no move, no route, no color.
 - Demo / rough / reference tracks have their audio moved onto the REF
@@ -249,10 +259,18 @@ before importing — one engine connection for the whole run:
 
 - **Session name** — you type it (prefilled from the stems folder
   name). Illegal characters (`/ \ : * ? " < > |`) are replaced with `-`.
-- **Template** — default "JG Mix Template", editable, remembered.
+- **Template** — pick it from the dropdown (default "JG Mix Template",
+  editable, remembered) or type a name by hand. The dropdown reads
+  the `.ptxt` files in `~/Documents/Pro Tools/Session Templates` —
+  that is the only place it looks, so factory templates shipped
+  with Pro Tools (which live inside the app bundle) are not listed
+  and have to be typed by hand. `PREP_TEMPLATES_DIR` overrides the
+  folder (used for testing). The CLI lists the same templates with
+  `--list-templates`.
 - **Template group** — the folder the template sits in under Session
   Templates in Pro Tools (Dashboard > Session Templates). Blank means
-  a top-level template. If Pro Tools cannot find the template, the run
+  a top-level template. Picking a template from the dropdown fills
+  the group in for you. If Pro Tools cannot find the template, the run
   stops before importing anything and tells you to check the name and
   group.
 - **Save in** — where the new `.ptx` goes (remembered).
