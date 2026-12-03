@@ -89,6 +89,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import os
@@ -567,8 +568,14 @@ def analyze_items(items: list[ImportItem], cfg: PrepConfig,
         detect_pairs(items)
         flag_duplicate_names(items)
         return
-    for r in items:
-        probe = probe_audio(r.path, ffmpeg_cmd)
+    # Probe in parallel: each probe is an ffmpeg subprocess (the
+    # Python thread just waits on it), so 8 at a time cuts a 39-stem
+    # folder from ~25s to ~5s. executor.map keeps the results in
+    # input order, so the decisions below are unchanged.
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        probes = list(ex.map(
+            lambda r: probe_audio(r.path, ffmpeg_cmd), items))
+    for r, probe in zip(items, probes):
         if probe is None:
             r.status = "problem"
             r.problem = "could not read audio (import as-is or skip)"
