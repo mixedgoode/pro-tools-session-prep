@@ -108,24 +108,55 @@ local function waitFor(fn, timeout)
     return nil
 end
 
--- Find an open context/popup menu. Context menus are direct children
--- of the app element (role AXMenu); the menu bar is AXMenuBar, not
--- AXMenu — so a direct-children check is both correct and CHEAP.
+-- Find an open context/popup menu. Check the app's direct children
+-- first, then each window's direct children — menus attach to one or
+-- the other, and both checks are cheap (no tree walk).
 -- (An earlier version did a recursive tree walk on every poll while
 -- waiting, which in a 130-track session blew past the `hs -c` reply
--- timeout twice. Never walk the tree to find a menu: if the menu is
--- not a direct child, diagClick() below will show where it actually
--- appears, and the lookup gets adapted from evidence, not guesses.)
+-- timeout twice. Never walk the tree to find a menu.)
 local function findOpenMenu(ax)
-    local ok, children = pcall(function()
-        return ax:attributeValue("AXChildren")
+    local function scan(el)
+        local ok, children = pcall(function()
+            return el:attributeValue("AXChildren")
+        end)
+        if ok and children then
+            for _, child in ipairs(children) do
+                if attr(child, "AXRole") == "AXMenu" then return child end
+            end
+        end
+        return nil
+    end
+    local m = scan(ax)
+    if m then return m end
+    local ok, wins = pcall(function()
+        return ax:attributeValue("AXWindows")
     end)
-    if ok and children then
-        for _, child in ipairs(children) do
-            if attr(child, "AXRole") == "AXMenu" then return child end
+    if ok and wins then
+        for _, w in ipairs(wins) do
+            m = scan(w)
+            if m then return m end
         end
     end
     return nil
+end
+
+-- Open a track's context menu without needing mouse coordinates:
+-- AXShowMenu on the element itself. Falls back to a synthesized
+-- right-click at the element's center. Returns "axshowmenu",
+-- "rightclick", or nil.
+local function openContextMenu(el)
+    local ok = pcall(function()
+        el:performAction("AXShowMenu")
+    end)
+    if ok then
+        sleep(0.6)
+        return "axshowmenu"
+    end
+    local pt = center(el)
+    if not pt then return nil end
+    hs.eventtap.rightClick(pt)
+    sleep(0.6)
+    return "rightclick"
 end
 
 local function menuItems(menu)
@@ -241,15 +272,20 @@ function goode.moveTracksToFolder(trackNames, folderName)
             "' in the Edit window. Run goode.diagnose() and paste the output."
     end
     local target, how = rightClickTarget(group, first)
-    local pt = center(target)
-    if not pt then
-        return "ERROR: no position for the right-click target (" .. how .. ")."
+    -- Open the context menu via AXShowMenu (no coordinates needed);
+    -- fall back to a synthesized right-click at the target's center.
+    local method = openContextMenu(group)
+    if not method then
+        method = openContextMenu(target)
     end
-    hs.eventtap.rightClick(pt)
+    if not method then
+        return "ERROR: could not open a context menu for '" .. first ..
+            "' (tried AXShowMenu on the group and on its " .. how .. ")."
+    end
     local menu = waitFor(function() return findOpenMenu(ax) end, 5)
     if not menu then
-        return "ERROR: no context menu appeared after right-clicking '" ..
-            first .. "' (" .. how .. ")."
+        return "ERROR: no context menu appeared after opening it for '" ..
+            first .. "' (via " .. method .. ")."
     end
     -- Find "Move to..." and open its submenu.
     local moveItem = nil
@@ -424,21 +460,37 @@ function goode.diagClick()
     add("TRACK: " .. titleOf(firstGroup))
     local target, how = rightClickTarget(firstGroup, titleOf(firstGroup))
     local pt = center(target)
-    if not pt then return "ERROR: no position for right-click target." end
-    add(string.format("RIGHT-CLICK: %s at x=%.0f y=%.0f", how, pt.x, pt.y))
-    hs.eventtap.rightClick(pt)
-    sleep(1.0)
-    add("APP DIRECT CHILDREN after right-click:")
-    local ok, children = pcall(function()
-        return ax:attributeValue("AXChildren")
-    end)
-    if ok and children then
-        for _, child in ipairs(children) do
-            add("  [" .. (attr(child, "AXRole") or "?") .. "] " ..
-                titleOf(child))
+    if pt then
+        add(string.format("TARGET: %s at x=%.0f y=%.0f", how, pt.x, pt.y))
+    end
+    local method = openContextMenu(firstGroup)
+    if not method then method = openContextMenu(target) end
+    add("OPENED MENU VIA: " .. (method or "FAILED"))
+    sleep(0.5)
+    local function listChildren(el, label)
+        add(label)
+        local ok, children = pcall(function()
+            return el:attributeValue("AXChildren")
+        end)
+        if ok and children then
+            for _, child in ipairs(children) do
+                add("  [" .. (attr(child, "AXRole") or "?") .. "] " ..
+                    titleOf(child))
+            end
+        else
+            add("  (could not read children)")
+        end
+    end
+    listChildren(ax, "APP DIRECT CHILDREN after opening menu:")
+    listChildren(win, "EDIT WINDOW DIRECT CHILDREN after opening menu:")
+    local menu = findOpenMenu(ax)
+    if menu then
+        add("MENU ITEMS:")
+        for _, item in ipairs(menuItems(menu)) do
+            add("  - " .. titleOf(item))
         end
     else
-        add("  (could not read app children)")
+        add("NO AXMenu found under app or Edit window.")
     end
     hs.eventtap.keyStroke({}, "escape")
     return table.concat(lines, "\n")
@@ -504,9 +556,13 @@ function goode.diagnose()
         add("Right-click target would be: " .. how)
         local pt = center(target)
         if pt then
-            add(string.format("Right-click point: x=%.0f y=%.0f", pt.x, pt.y))
-            hs.eventtap.rightClick(pt)
-            local menu = waitFor(function() return findOpenMenu(ax) end, 5)
+            add(string.format("Target point: x=%.0f y=%.0f", pt.x, pt.y))
+        end
+        local method = openContextMenu(firstGroup)
+        if not method then method = openContextMenu(target) end
+        add("Menu opened via: " .. (method or "FAILED"))
+        if method then
+            local menu = waitFor(function() return findOpenMenu(ax) end, 3)
             if menu then
                 add("\nCONTEXT MENU items:")
                 for _, item in ipairs(menuItems(menu)) do
