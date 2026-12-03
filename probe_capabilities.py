@@ -63,6 +63,10 @@ class CId_GetColorPalette(Operation):
     pass
 
 
+class CId_GetMonitorOutputPath(Operation):
+    pass
+
+
 class _TrackIdOrNameOp(Operation):
     """Base for ops whose request has a track_ids/track_names pair.
 
@@ -264,11 +268,11 @@ def main(argv: list[str] | None = None) -> int:
                     "PASS — lands inside folder" if inside_folder
                     else "FAIL — lands outside folder (fallback needed)")
 
-                # 5. Color round-trip.
+                # 5. Color calibration. Last run: SetTrackColor with
+                # index 7 read back as palette[6] ('#ffbd0054'), so
+                # the index space may be 1-based. Try the matched
+                # index, +1, and 0, reading each back.
                 try:
-                    # Nearest-RGB match (same helper prep_session.py
-                    # uses — the palette entries are hex, so the old
-                    # name matching here never matched anything).
                     from prep_session import match_color_to_palette
                     idx = match_color_to_palette(args.color, palette)
                     if idx is None:
@@ -276,55 +280,81 @@ def main(argv: list[str] | None = None) -> int:
                               f"'{args.color}'.")
                         results["color"] = "SKIP (no palette entry)"
                     else:
-                        # Track NAMES, not ids: that is py-ptsl's own
-                        # convention (every wrapped track op passes
-                        # track_names), and the ids from track_list
-                        # are unverified as op arguments.
-                        cop = CId_SetTrackColor(
-                            track_names=[PROBE_NAME], color_index=idx)
-                        engine.client.run(cop)
-                        back = find_tracks(engine, PROBE_NAME)[0]
-                        print(f"[5] Set color index {idx} "
-                              f"({palette[idx]!r}); read back "
-                              f"track.color={back.color!r}; "
-                              f"success_count="
-                              f"{getattr(cop.response, 'success_count', '?')}")
-                        results["color"] = (
-                            "PASS" if back.color and
-                            back.color.lower() in
-                            (args.color.lower(), palette[idx].lower())
-                            else f"CHECK — read back {back.color!r}")
+                        readbacks: dict[int, str] = {}
+                        for trial in (idx, idx + 1, 0):
+                            try:
+                                cop = CId_SetTrackColor(
+                                    track_names=[PROBE_NAME],
+                                    color_index=trial)
+                                engine.client.run(cop)
+                                back = find_tracks(engine, PROBE_NAME)[0]
+                                readbacks[trial] = back.color or ""
+                                print(f"[5] set {trial} "
+                                      f"({palette[trial]!r}) -> read back "
+                                      f"{back.color!r}")
+                            except Exception as exc:
+                                print(f"[5] set {trial} failed: "
+                                      f"{_cmd_err(exc)}")
+                        want = palette[idx].lower()
+                        if readbacks.get(idx + 1, "").lower() == want:
+                            print("[5] CALIBRATION: color_index is "
+                                  "1-based — send idx+1")
+                            results["color"] = "CALIBRATED 1-based"
+                        elif readbacks.get(idx, "").lower() == want:
+                            print("[5] CALIBRATION: color_index is "
+                                  "0-based")
+                            results["color"] = "PASS (0-based)"
+                        else:
+                            print(f"[5] CALIBRATION unclear: {readbacks}")
+                            results["color"] = f"CHECK — {readbacks}"
                 except Exception as exc:
                     print(f"[5] FAIL — SetTrackColor: {_cmd_err(exc)}")
                     results["color"] = "FAIL"
 
                 # 5b. Output assignment test (only with --output-test).
-                # Hypothesis: signalpath_ids accepts the bus NAME
-                # ("DRUMS BUS"). There is no PTSL command to list
-                # signal paths, so if names don't work the ids are
-                # undiscoverable from the API and outputs stay manual.
-                # The probe pauses afterwards so you can LOOK at the
-                # probe track's output selector in the Mix window
-                # before cleanup deletes it.
+                # The bus NAME was rejected ("Signal path with ID
+                # 'DRUMS BUS' was not found"), so try the bus track's
+                # own id as the signalpath_id, and print the monitor
+                # output path to learn the id format. The probe pauses
+                # after a successful send so you can LOOK at the probe
+                # track's output selector in the Mix window before
+                # cleanup deletes it.
                 if args.output_test:
                     try:
-                        oop = CId_SetTrackMainOutputAssignments(
-                            track_names=[PROBE_NAME],
-                            signalpath_ids=[args.output_test])
-                        engine.client.run(oop)
-                        print(f"[5b] SetTrackMainOutputAssignments sent: "
-                              f"track '{PROBE_NAME}' -> "
-                              f"'{args.output_test}' (no error raised)")
-                        print(f"[5b] CHECK NOW in Pro Tools: the probe "
-                              f"track's output selector should read "
-                              f"'{args.output_test}'.")
-                        input("[5b] Press Enter after checking (the "
-                              "probe track is deleted next) ...")
-                        results["output_test"] = (
-                            "SENT — visual check needed (see above)")
+                        mop = CId_GetMonitorOutputPath()
+                        engine.client.run(mop)
+                        print(f"[5b] Monitor output path: "
+                              f"{getattr(mop.response, 'monitor_path', mop.response)!r}")
                     except Exception as exc:
-                        print(f"[5b] FAIL — SetTrackMainOutputAssignments: "
+                        print(f"[5b] GetMonitorOutputPath failed: "
                               f"{_cmd_err(exc)}")
+                    bus_track = next(
+                        (t for t in tracks if t.name == args.output_test),
+                        None)
+                    candidates = []
+                    if bus_track is not None:
+                        candidates.append(("bus track id", bus_track.id))
+                    candidates.append(("bus name (retest)",
+                                        args.output_test))
+                    for label, cand in candidates:
+                        try:
+                            oop = CId_SetTrackMainOutputAssignments(
+                                track_names=[PROBE_NAME],
+                                signalpath_ids=[cand])
+                            engine.client.run(oop)
+                            print(f"[5b] SENT with {label}: {cand!r} — "
+                                  f"CHECK NOW in Pro Tools: the probe "
+                                  f"track's output selector should read "
+                                  f"'{args.output_test}'.")
+                            input("[5b] Press Enter after checking (the "
+                                  "probe track is deleted next) ...")
+                            results["output_test"] = (
+                                f"SENT via {label}")
+                            break
+                        except Exception as exc:
+                            print(f"[5b] FAIL with {label} {cand!r}: "
+                                  f"{_cmd_err(exc)}")
+                    else:
                         results["output_test"] = "FAIL"
         except Exception as exc:
             print(f"[4] FAIL — probe track could not be created: "
