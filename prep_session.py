@@ -60,8 +60,16 @@ WHAT PTSL CANNOT DO (full 138-command enum checked Dec 2, 2026):
     exist in PTSL, not mix groups.
   * Read back a track's output assignment. Track has no output field;
     GetTrackControlInfo only covers volume/pan/mute/plugin params.
-  Workarounds: see README.md and probe_capabilities.py. The manual
-  steps are printed in the verification report.
+  Workarounds: folder moves + outputs are done by move_via_ui.py +
+  hammerspoon_move.lua — Hammerspoon (free, macOS Accessibility) drives
+  Pro Tools' own menus: right-click a selected track's nameplate ->
+  "Move to..." -> folder, and click the Mix-window output selector ->
+  pick the bus by name. No drag, no signal-path id needed. The move
+  plan is written automatically after each import
+  (prep-move-plan-<stamp>.json next to the report). Run
+  move_via_ui.py --diagnose FIRST and paste the dump back before a real
+  run — the AX selectors are written from forum evidence, not a live
+  dump of the session yet. See README.md.
 
 NOT TESTED LIVE: Pro Tools is not installed on the machine this was
 written on. Run probe_capabilities.py first on the Mac with the
@@ -1125,9 +1133,11 @@ def _execute_import(units: list[tuple[MatchResult, Path]],
             _folder_cfg = cfg.folder(r.folder) or {}
             bus = _folder_cfg.get("output", "?")
             folder_verdict = (
-                "folder: PENDING MANUAL STEP — PTSL cannot move tracks "
-                f"into folders; drag '{t.name}' into '{r.folder}' in "
-                f"the Edit window, then set its output to '{bus}'")
+                "folder: PENDING — PTSL cannot move tracks into folders; "
+                f"run move_via_ui.py --plan <prep-move-plan-*.json> "
+                f"(Hammerspoon: right-click 'Move to...' -> '{r.folder}'), "
+                f"or drag '{t.name}' into '{r.folder}' by hand, then set "
+                f"its output to '{bus}'")
             print(f"  {t.name}: {color_verdict}; {folder_verdict}")
             report.append(f"{t.name} -> {r.folder}: {color_verdict}. "
                           f"{folder_verdict}.")
@@ -1167,6 +1177,35 @@ def _execute_import(units: list[tuple[MatchResult, Path]],
         skipped = [r for r in results if r.status == "skipped"]
         for r in skipped:
             report.append(f"  - {r.path.name}: skipped by user, not imported.")
+
+        # Move plan for the Hammerspoon driver (move_via_ui.py): the
+        # folder moves + outputs PTSL cannot do. Written next to the
+        # report so the driver can pick it up with --plan.
+        import json as _json
+        plan_entries = []
+        for track_id, r in planned.items():
+            t = final_by_id.get(track_id)
+            if t is None or not r.folder:
+                continue
+            _folder_cfg = cfg.folder(r.folder) or {}
+            plan_entries.append({
+                "track": t.name,
+                "folder": r.folder,
+                "bus": _folder_cfg.get("output", ""),
+                "format": "Stereo",
+            })
+        plan_path = report_path.with_name(
+            report_path.name.replace("prep-report-", "prep-move-plan-")
+            .replace(".txt", ".json"))
+        with open(plan_path, "w", encoding="utf-8") as _f:
+            _json.dump({"tracks": plan_entries}, _f, indent=2)
+        print(f"\nMove plan written to {plan_path}")
+        print("  Run it with: python3 move_via_ui.py --plan "
+              f"{plan_path.name}   (needs Hammerspoon — see README)")
+        report.append("")
+        report.append(f"MOVE PLAN (Hammerspoon): {plan_path.name}")
+        report.append("  Run: python3 move_via_ui.py --plan "
+                      f"{plan_path.name}")
 
     with open(report_path, "w", encoding="utf-8") as f:
         f.write("\n".join(report) + "\n")
