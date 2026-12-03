@@ -82,6 +82,16 @@ def find_tracks(engine, name: str):
     return [t for t in engine.track_list() if t.name == name]
 
 
+def _cmd_err(exc: Exception) -> str:
+    """Readable detail from a PTSL CommandError.
+
+    Its repr is empty (CommandError() prints nothing) — the real
+    message lives in str(exc): "ErrType X: Name (message)".
+    """
+    text = str(exc).strip()
+    return text if text else repr(exc)
+
+
 def audio_file_sample_rate(path: Path) -> int | None:
     """Sample rate of a WAV/AIFF file via stdlib only (None if unreadable)."""
     try:
@@ -179,18 +189,28 @@ def main(argv: list[str] | None = None) -> int:
             # 4. Create probe track after the anchor.
             # NOTE: Engine.create_new_tracks() does NOT expose the
             # insertion-point fields, so the op is run directly.
-            # TODO (verify live): does Pro Tools place the new track
-            # inside the routing folder, or just after it?
+            # The insertion question is already answered (FAIL, twice)
+            # — so if the insertion-point create itself raises, fall
+            # back to a plain create: the color/output tests must not
+            # be gated behind it.
             from ptsl import ops
-            op = ops.CId_CreateNewTracks(
-                number_of_tracks=1,
-                track_name=PROBE_NAME,
-                track_format=pt.TF_Stereo,
-                track_type=pt.TT_Audio,
-                insertion_point_position=pt.TIPoint_After,
-                insertion_point_track_name=anchor,
-            )
-            engine.client.run(op)
+            try:
+                op = ops.CId_CreateNewTracks(
+                    number_of_tracks=1,
+                    track_name=PROBE_NAME,
+                    track_format=pt.TF_Stereo,
+                    track_type=pt.TT_Audio,
+                    insertion_point_position=pt.TIPoint_After,
+                    insertion_point_track_name=anchor,
+                )
+                engine.client.run(op)
+            except Exception as exc:
+                print(f"[4] Insertion-point create failed "
+                      f"({_cmd_err(exc)}); retrying as a plain "
+                      f"create ...")
+                engine.create_new_tracks(
+                    number_of_tracks=1, track_name=PROBE_NAME,
+                    track_format=pt.TF_Stereo, track_type=pt.TT_Audio)
             created = find_tracks(engine, PROBE_NAME)
             if not created:
                 print("[4] FAIL — probe track was not created.")
@@ -266,7 +286,10 @@ def main(argv: list[str] | None = None) -> int:
                               f"{exc!r}")
                         results["output_test"] = "FAIL"
         except Exception as exc:
-            print(f"[4] FAIL — CreateNewTracks: {exc!r}")
+            print(f"[4] FAIL — probe track could not be created: "
+                  f"{_cmd_err(exc)}")
+            print("    Check Pro Tools for a dialog blocking it (e.g. "
+                  "missing files) and re-run.")
             results["insertion"] = "FAIL"
         finally:
             # 6. Delete the probe track.
