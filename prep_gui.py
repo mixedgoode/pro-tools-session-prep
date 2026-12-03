@@ -17,10 +17,12 @@ What it does:
   3. APPLY imports the confirmed files into the open Pro Tools
      session (Copy + ConvertAudio, session rate) — nothing imports
      before APPLY. Optionally creates a fresh session from a Pro
-     Tools template first ("JG Mix Template" by default — the name
-     is editable and remembered, so the app works with any
-     template). The import runs in a background thread with a
-     progress bar; the window stays responsive.
+     Tools template first — pick it from the dropdown (read from
+     ~/Documents/Pro Tools/Session Templates; "JG Mix Template"
+     by default, editable and remembered, so the app works with
+     any template) or type a name by hand. The import runs in a
+     background thread with a progress bar; the window stays
+     responsive.
   4. "Undo last import" deletes exactly the tracks from the latest
      import report, only in the matching session.
 
@@ -131,6 +133,16 @@ class PrepApp:
         self._active_tasks = 0
         self._importing = False
         self._session_name_edited = False
+        # Session templates found on disk (feature 12) — filled by
+        # _load_templates() during _build_ui.
+        self._templates: list[tuple[str, str]] = []
+        self._template_by_label: dict[str, tuple[str, str]] = {}
+        # (group, name) of the template picked from the dropdown —
+        # needed because a plain name can exist in several groups
+        # ("JG Mix Template" top-level AND in "My Mixes"), so the
+        # name alone does not identify the pick. Cleared on any
+        # manual edit of the template field.
+        self._selected_template: tuple[str, str] | None = None
         try:
             self.cfg = load_config()
             _cmd, self.ffmpeg_src = ps.resolve_ffmpeg(
@@ -199,9 +211,22 @@ class PrepApp:
             "<Key>", lambda _e: self._mark_session_name_edited())
         ttk.Label(grid, text="Template:").grid(
             row=1, column=0, sticky=tk.W, padx=4, pady=2)
-        self.template_entry = ttk.Entry(grid, width=40)
+        # Template dropdown (feature 12): read from the Pro Tools
+        # templates folder so the name/group never has to be typed
+        # from memory. Editable — typing a custom name still works
+        # (factory templates live in the app bundle, not the
+        # templates folder, so they are not listed).
+        self.template_entry = ttk.Combobox(grid, width=38)
         self.template_entry.grid(row=1, column=1, sticky=tk.EW,
                                  padx=4, pady=2)
+        self.template_entry.bind("<<ComboboxSelected>>",
+                                 self._on_template_selected)
+        self.template_entry.bind(
+            "<KeyRelease>", lambda _e: self._clear_template_selection())
+        self.template_refresh_btn = ttk.Button(
+            grid, text="Refresh", command=self._on_refresh_templates)
+        self.template_refresh_btn.grid(row=1, column=2, padx=4, pady=2)
+        self._load_templates()
         self.template_entry.insert(
             0, self.settings.get("template_name", "JG Mix Template"))
         ttk.Label(grid, text="Template group:").grid(
@@ -225,7 +250,7 @@ class PrepApp:
         self._new_session_widgets = [
             self.session_name_entry, self.template_entry,
             self.template_group_entry, self.location_entry,
-            self.location_btn]
+            self.location_btn, self.template_refresh_btn]
         self._on_new_session_toggle()
 
         columns = ("file", "track", "action", "rate", "notes")
@@ -301,8 +326,10 @@ class PrepApp:
     def _set_entry_text(self, entry: ttk.Entry, text: str) -> None:
         """Set an entry's text even when it is disabled (insert/delete
         on a disabled Entry are silently ignored by Tk, so prefill
-        would vanish without this)."""
-        was_disabled = str(entry["state"]) == tk.DISABLED
+        would vanish without this). Uses instate — the ttk state
+        option reads back as an index object, so a plain
+        == 'disabled' check never matches."""
+        was_disabled = entry.instate(["disabled"])
         if was_disabled:
             entry.config(state=tk.NORMAL)
         entry.delete(0, tk.END)
@@ -312,6 +339,80 @@ class PrepApp:
 
     def _mark_session_name_edited(self) -> None:
         self._session_name_edited = True
+
+    # -- session templates (feature 12) -------------------------------------
+
+    def _load_templates(self) -> None:
+        """Scan the Pro Tools templates folder and fill the
+        template dropdown. A missing/empty folder leaves the
+        dropdown empty — manual entry still works exactly as
+        before."""
+        self._templates = ps.scan_session_templates()
+        self._template_by_label = {
+            ps.template_label(group, name): (group, name)
+            for group, name in self._templates}
+        self.template_entry["values"] = sorted(
+            self._template_by_label)
+
+    def _on_refresh_templates(self) -> None:
+        """Re-scan the templates folder (in case one was added
+        while the app is open). Keeps the current name/group."""
+        self._load_templates()
+        self.progress_label.config(
+            text=f"Templates refreshed — {len(self._templates)} "
+                 f"found")
+
+    def _set_combobox_text(self, combo: ttk.Combobox,
+                           text: str) -> None:
+        """Set a Combobox's text even when it is disabled (uses
+        instate — the ttk state option reads back as a tuple, so a
+        plain == 'disabled' check does not work)."""
+        was_disabled = combo.instate(["disabled"])
+        if was_disabled:
+            combo.config(state=tk.NORMAL)
+        combo.delete(0, tk.END)
+        combo.insert(0, text)
+        if was_disabled:
+            combo.config(state=tk.DISABLED)
+
+    def _clear_template_selection(self) -> None:
+        """Manual typing invalidates the stored dropdown pick."""
+        self._selected_template = None
+
+    def _on_template_selected(self, _event=None) -> None:
+        """A dropdown pick fills both the template name and its
+        group, and remembers the pick (see _selected_template).
+        Free-typed text (not a listed label) is left alone — the
+        name is whatever was typed, the group stays as-is."""
+        label = self.template_entry.get().strip()
+        found = self._template_by_label.get(label)
+        if found is None:
+            return
+        group, name = found
+        self._selected_template = (group, name)
+        self._set_combobox_text(self.template_entry, name)
+        self._set_entry_text(self.template_group_entry, group)
+
+    def _current_template(self) -> tuple[str, str]:
+        """(template name, template group) from the template
+        fields. The stored dropdown pick wins when the fields
+        still show it (a plain name can exist in several groups,
+        so the name alone does not identify the pick); a label
+        with a group suffix ("Name  (Group)") resolves through
+        the scanned list; anything else is the typed name with
+        the typed group (so a template the scan cannot see still
+        works)."""
+        text = self.template_entry.get().strip()
+        group_text = self.template_group_entry.get().strip()
+        selected = self._selected_template
+        if selected is not None and text == selected[1] \
+                and group_text == selected[0]:
+            return selected[1], selected[0]
+        if "  (" in text:
+            found = self._template_by_label.get(text)
+            if found is not None:
+                return found[1], found[0]
+        return text, group_text
 
     # -- source selection (folder / zip, feature 1) ------------------------
 
@@ -348,8 +449,20 @@ class PrepApp:
             self._zip_tmpdir = None
             self._zip_source = None
 
+    def _picker_start_dir(self) -> str:
+        """Starting directory for the stems pickers: ~/Downloads
+        when it exists (stems usually land there as zips from
+        WeTransfer/Dropbox/Drive), else the home directory. This
+        is only the dialog's starting directory — the remembered
+        last folder still prefills the path and auto-previews."""
+        downloads = Path.home() / "Downloads"
+        return str(downloads) if downloads.is_dir() \
+            else str(Path.home())
+
     def _on_choose_folder(self) -> None:
-        folder = filedialog.askdirectory(title="Choose stems folder")
+        folder = filedialog.askdirectory(
+            title="Choose stems folder",
+            initialdir=self._picker_start_dir())
         if not folder:
             return
         self._set_source(Path(folder))
@@ -357,7 +470,8 @@ class PrepApp:
     def _on_choose_zip(self) -> None:
         path = filedialog.askopenfilename(
             title="Choose stems .zip",
-            filetypes=[("Zip files", "*.zip"), ("All files", "*.*")])
+            filetypes=[("Zip files", "*.zip"), ("All files", "*.*")],
+            initialdir=self._picker_start_dir())
         if not path:
             return
         self._set_source(Path(path))
@@ -697,12 +811,12 @@ class PrepApp:
                     "Save location needed",
                     "Choose where the new session should be saved.")
                 return
+            template_name, template_group = \
+                self._current_template()
             new_session = {
-                "template_group":
-                    self.template_group_entry.get(),
+                "template_group": template_group,
                 "template_name":
-                    self.template_entry.get().strip()
-                    or "JG Mix Template",
+                    template_name or "JG Mix Template",
                 "session_name": session_name,
                 "location": location,
             }
