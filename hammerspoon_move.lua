@@ -108,17 +108,31 @@ local function waitFor(fn, timeout)
     return nil
 end
 
--- Find the first AXMenu under the app element (a context/popup menu that
--- just opened). Menus appear asynchronously, so call via waitFor.
+-- Find the first AXMenu under the app element that is NOT part of the
+-- menu bar. The menu bar's Apple menu is always present as an AXMenu in
+-- the app tree, so a naive first-match grabs it instead of the context
+-- or popup menu that just opened. Context menus are NOT under AXMenuBar.
 local function findOpenMenu(ax)
     local found = nil
-    walk(ax, function(el)
-        if attr(el, "AXRole") == "AXMenu" then
+    local function search(el, inMenuBar)
+        if found or not el then return end
+        local role = attr(el, "AXRole")
+        if role == "AXMenuBar" then inMenuBar = true end
+        if role == "AXMenu" and not inMenuBar then
             found = el
-            return true
+            return
         end
-        return false
-    end)
+        local ok, children = pcall(function()
+            return el:attributeValue("AXChildren")
+        end)
+        if ok and children then
+            for _, child in ipairs(children) do
+                search(child, inMenuBar)
+                if found then return end
+            end
+        end
+    end
+    search(ax, false)
     return found
 end
 
@@ -305,9 +319,11 @@ function goode.setOutput(trackNames, busName, format)
         return "ERROR: could not find channel strip for '" .. first ..
             "' in the Mix window. Run goode.diagnose() and paste the output."
     end
-    -- The output selector is a popup button on the strip. Input is above
-    -- it, output below — take the popup buttons sorted by Y and prefer
-    -- the second one; the diagnose dump shows the real layout.
+    -- The output selector is a popup button on the strip. Pick it by
+    -- title ("Audio Output Path selector") — the diagnose dump proved
+    -- the layout: input y=657, output y=675, automation y=708, so the
+    -- output is the 2nd popup button, but the title match is robust
+    -- across strip types (auxes have a different button set).
     local buttons = {}
     walk(strip, function(el)
         if attr(el, "AXRole") == "AXPopUpButton" then
@@ -323,7 +339,14 @@ function goode.setOutput(trackNames, busName, format)
         local pa, pb = attr(a, "AXPosition"), attr(b, "AXPosition")
         return (pa and pa.y or 0) < (pb and pb.y or 0)
     end)
-    local btn = buttons[2] or buttons[1]
+    local btn = nil
+    for _, b in ipairs(buttons) do
+        if titleOf(b):find("Output Path selector") then
+            btn = b
+            break
+        end
+    end
+    btn = btn or buttons[2] or buttons[1]
     local btnTitle = titleOf(btn)
     pcall(function() btn:performAction("AXPress") end)
     local menu = waitFor(function() return findOpenMenu(ax) end, 5)
@@ -430,6 +453,7 @@ function goode.diagnose()
         add("Right-click target would be: " .. how)
         local pt = center(target)
         if pt then
+            add(string.format("Right-click point: x=%.0f y=%.0f", pt.x, pt.y))
             hs.eventtap.rightClick(pt)
             local menu = waitFor(function() return findOpenMenu(ax) end, 5)
             if menu then
